@@ -163,18 +163,9 @@ phase_luks_toggle() {
 # ── Phase 5: Partitioning options ────────────────────────────────────────────
 
 phase_partition_options() {
-    local part_opts=(
-        "0" "Full disk (entire partition)"
-        "1" "Leave last 1TB unpartitioned"
-    )
-
-    $DIALOG --title "Partitioning Options" --menu \
-        "Choose partitioning scheme:" \
-        12 65 2 "${part_opts[@]}" 2>"$TMP_DIR/part_sel"
-
-    if [ $? -ne 0 ]; then return 1; fi
-
-    PART_MODE=$($DIALOG --stdout "$(cat "$TMP_DIR/part_sel")") || return 1
+    PART_SIZE=$(input_box "Btrfs Partition Size" \
+        "Enter size for the Arch Linux btrfs partition (in GB).\n\nDefaults to the entire remaining disk if left blank.\nEFI boot partition will be 1 GB." \
+        "") || return 1
 
     confirm_box "This will wipe all data on $MAINDISK!\n\nProceed with partitioning?" || return 1
 }
@@ -187,10 +178,14 @@ phase_execute_partitioning() {
     fi
 
     local PART_CMD
-    if [ "${PART_MODE:-0}" = "1" ]; then
-        # Leave 1TB at the end (approximate)
-        PART_CMD="-n1:0:+1G -t1:ef00 -c1:EFI -n2:0:-1T -t2:8304 -c2:LINUX"
+    if [ -n "${PART_SIZE:-}" ]; then
+        # Remove trailing G/g suffix (validate GB unit)
+        local size_val="${PART_SIZE%G}"
+        size_val="${size_val%g}"
+        # Create partition with user-specified size (relative to partition 1 end)
+        PART_CMD="-n1:0:+1G -t1:ef00 -c1:EFI -n2:+${size_val}G -t2:8304 -c2:LINUX"
     else
+        # Default: full remaining disk for btrfs
         PART_CMD="-n1:0:+1G -t1:ef00 -c1:EFI -N2 -t2:8304 -c2:LINUX"
     fi
 
@@ -483,12 +478,23 @@ phase_execute_hostname_user() {
     # User creation
     useradd -m "$USERNAME"
     usermod -aG wheel,power,storage,users "$USERNAME"
+
+    # Add optional groups (video, render) if they exist on the system
+    for grp in video render; do
+        if getent group "$grp" &>/dev/null; then
+            usermod -aG "$grp" "$USERNAME"
+        fi
+    done
+
     echo "$USERNAME:$USER_PASS" | chpasswd > /dev/null 2>&1
 
     # Sudoers
     sed -i 's/^#%wheel ALL=(ALL) ALL/%wheel ALL=(ALL) ALL/' /mnt/etc/sudoers
 
-    info_box "User Created" "Root password set\nUsername: $USERNAME\nGroups: wheel, power, storage, users\nSudo: enabled (NOPASSWD removed, requires password)"
+    local GROUP_LIST="wheel, power, storage, users"
+    if getent group video &>/dev/null; then GROUP_LIST="$GROUP_LIST, video"; fi
+    if getent group render &>/dev/null; then GROUP_LIST="$GROUP_LIST, render"; fi
+    info_box "User Created" "Root password set\nUsername: $USERNAME\nGroups: $GROUP_LIST\nSudo: enabled (NOPASSWD removed, requires password)"
 }
 
 # ── Phase 12: Boot config + mkinitcpio ───────────────────────────────────────
@@ -640,7 +646,9 @@ phase_review_reboot() {
     review+="USERNAME: $USERNAME\n"
     review+="MAIN DISK: ${MAINDISK}\n"
     review+="LUKS ENCRYPTION: $( [ "${USE_LUKS:-0}" -eq 1 ] && echo "YES" || echo "NO")\n"
-    review+="PART MODE: $( [ "${PART_MODE:-0}" = "1" ] && echo "Full disk (entire)" || echo "Leave 1TB unpartitioned")\n"
+    local part_size_display="Full disk (all remaining space)"
+    [ -n "${PART_SIZE:-}" ] && part_size_display="${PART_SIZE} GB (leaving unallocated)"
+    review+="BTRFS PARTITION SIZE: ${part_size_display}\n"
     review+="REFLECTOR COUNTRY: $REFLECTOR_COUNTRY\n"
     review+="PRIMARY LOCALE: $PRIMARY_LOCALE\n"
 
@@ -662,7 +670,7 @@ echo "=== Arch Linux Installer (dialog TUI) ==="
 
 # Initialise default values
 USE_LUKS=0
-PART_MODE=0
+PART_SIZE=""
 REFLECTOR_COUNTRY="AU"
 PRIMARY_LOCALE="en_AU.UTF-8"
 HOSTNAME="archlinux"

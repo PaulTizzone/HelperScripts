@@ -1,6 +1,10 @@
 # HelperScripts
 
-Commonly used helper scripts (mostly for my own use, publicly open).
+<p align="center">
+  <img src="https://img.shields.io/badge/%F0%9F%A4%AC_AI_Assisted-32CD32?style=for-the-badge" alt="AI Assisted">
+</p>
+
+> **Disclaimer:** The scripts in this repository were human-written and AI-refactored/optimised. Some AI tools — namely Qwen and Claude — were used for script enhancements and optimisations.
 
 ## Quick Installation
 
