@@ -300,7 +300,7 @@ phase_auto_detect_packages() {
     fi
 
     # Let the user see what was auto-detected
-    local pkg_list="base linux linux-firmware pacman-contrib base-devel util-linux nano cryptsetup btrfs-progs git unzip sbctl networkmanager sudo openssh efibootmgr bluez bluez-utils"
+    local pkg_list="base linux linux-firmware pacman-contrib base-devel util-linux nano cryptsetup btrfs-progs git unzip sbctl networkmanager sudo openssh efibootmgr bluez bluez-utils dialog"
     if [ ${#extra_pkgs[@]} -gt 0 ]; then
         info_box "Auto-detected Packages" "Extra packages:\n$(printf '  %s\n' "${extra_pkgs[@]}")\n\nThese will be added to the pacstrap command."
         pkg_list+=" ${extra_pkgs[*]}"
