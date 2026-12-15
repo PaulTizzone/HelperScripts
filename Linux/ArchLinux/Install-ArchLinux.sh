@@ -66,35 +66,7 @@ exit_on_error() {
     exit 1
 }
 
-# ── Phase 1: Prerequisites ───────────────────────────────────────────────────
-
-phase_prereqs() {
-    # UEFI check
-    if [ ! -d /sys/firmware/efi ]; then
-        exit_on_error "Not running in UEFI mode. This script requires UEFI."
-    fi
-    log_file "Phase 1: Prerequisites — UEFI confirmed"
-    local BOOT_MODE
-    BOOT_MODE=$(cat /sys/firmware/efi/fw_platform_size 2>/dev/null)
-    if [ "$BOOT_MODE" = "64" ]; then
-        info_box "UEFI Check" "UEFI boot mode confirmed (64-bit)."
-    else
-        info_box "UEFI Warning" "Unexpected UEFI boot mode size: $BOOT_MODE. Expecting 64."
-    fi
-
-    # Internet check
-    echo "Testing connectivity..."
-    if ! ping -c 3 -W 5 google.com &>/dev/null; then
-        exit_on_error "No internet connection. Please check your network setup."
-    fi
-    info_box "Network" "Internet connection verified.\n\nChecking network interfaces...\nip link | ip addr output:\n$(ip addr)"
-
-    # NTP sync
-    timedatectl set-ntp true
-    info_box "Time Sync" "System time synchronised (NTP enabled)."
-}
-
-# ── Phase 2: Install dialog ──────────────────────────────────────────────────
+# ── Phase 1: Install dialog (early, before any GUI) ──────────────────────────
 
 phase_install_dialog() {
     if [ -z "$DIALOG" ]; then
@@ -104,49 +76,83 @@ phase_install_dialog() {
     fi
 }
 
+# ── Phase 1.5: Unattended mode (skip all dialogs when -u/--unattended) ──────
+
+phase_unattended_check() {
+    if [ "${UNATTENDED:-0}" = "1" ]; then
+        info_box "Unattended Mode" "Running in unattended mode — all interactive prompts are skipped."
+    fi
+}
+
+# ── Phase 1: Install dialog (early, before any GUI) ──────────────────────────
+
+phase_install_dialog() {
+    if [ -z "$DIALOG" ]; then
+        info_box "Info" "Installing dialog...\nPlease wait..."
+        pacman --noconfirm -S dialog
+        DIALOG=$(command -v dialog)
+    fi
+}
+
+# ── Phase 2: Prerequisites ───────────────────────────────────────────────────
+
+phase_prereqs() {
+    # UEFI check
+    if [ ! -d /sys/firmware/efi ]; then
+        exit_on_error "Not running in UEFI mode. This script requires UEFI."
+    fi
+    log_file "Phase 2: Prerequisites — UEFI confirmed"
+    local BOOT_MODE
+    BOOT_MODE=$(cat /sys/firmware/efi/fw_platform_size 2>/dev/null)
+    if [ "$BOOT_MODE" = "64" ]; then
+        info_box "UEFI Check" "UEFI boot mode confirmed (64-bit)."
+    else
+        info_box "UEFI Warning" "Unexpected UEFI boot mode size: $BOOT_MODE. Expecting 64."
+    fi
+
+    # Internet check — show minimal output in the dialog
+    echo "Testing connectivity..."
+    if ! ping -c 3 -W 5 google.com &>/dev/null; then
+        exit_on_error "No internet connection. Please check your network setup."
+    fi
+    info_box "Network" "Internet connection verified."
+
+    # NTP sync
+    timedatectl set-ntp true
+    info_box "Time Sync" "System time synchronised (NTP enabled)."
+}
+
 # ── Phase 3: Disk selection ──────────────────────────────────────────────────
 
 phase_disk_select() {
     local disk_list=()
-    local idx=0
     log_file "Phase 3: Disk selection started"
 
-    # Collect whole disks (type=disk), skip virtual/network devices
+    # Collect whole disks (type=disk) as clean menu entries: <value> <display>
     while IFS=' ' read -r name size type model; do
         [ "$type" = "disk" ] || continue
-        # Skip removable if you want; for now include everything
-        disk_list+=("$idx" "$name  ($(size))")
-        idx=$((idx + 1))
-    done < <(lsblk --noheadings --output NAME,SIZE,TYPE,RM,MODEL | awk '{print $1, $2, $3, ($4=="1" ? "(removable)" : ""), ($5=="" ? "" : "(" $5 ")")}' | head -20)
-
-    if [ ${#disk_list[@]} -eq 0 ]; then
-        # Fallback: try broader listing
-        while IFS=' ' read -r name type; do
-            disk_list+=("$idx" "$name (detecting...)")
-            idx=$((idx + 1))
-        done < <(lsblk -dn --noheadings -o NAME,TYPE | awk '$2=="disk"')
-    fi
+        local display="$name"
+        [ -n "$size" ] && display+=" ($(echo "$size" | sed 's/[[:space:]]//g'))"
+        disk_list+=("$name" "$display")
+    done < <(lsblk --noheadings --output NAME,SIZE,TYPE,RM,MODEL | awk '$3=="disk"' | head -20)
 
     if [ ${#disk_list[@]} -eq 0 ]; then
         exit_on_error "No bootable disk detected. Aborting."
     fi
 
-    $DIALOG --title "Select Main Disk" --menu \
-        "Choose the disk to install Arch Linux on (WARNING: all data will be destroyed):\n\n$(lsblk -f | head -40)" \
-        22 70 $((${#disk_list[@]} / 2 + 1)) "${disk_list[@]}" 2>"$TMP_DIR/disk_sel"
+    # Let user pick by device name (not index). Menu value = raw NAME like sda, nvme0n1.
+    $DIALOG --title "Select Main Disk" \
+        --menu "Choose the disk to install Arch Linux on:\n\n(All data on the selected disk will be destroyed!)" \
+        12 45 $((${#disk_list[@]} / 2 + 1)) "${disk_list[@]}" 2>"$TMP_DIR/disk_sel" || return 1
 
-    if [ $? -ne 0 ]; then return 1; fi
-
-    MAINDISK=$($DIALOG --stdout --title "Selected Disk" --inputbox "$(cat "$TMP_DIR/disk_sel") is selected. Confirm the device name (e.g., nvme0n1 or sda):" \
-        8 55 "$(cat "$TMP_DIR/disk_sel")") || return 1
+    MAINDISK=$(<"$TMP_DIR/disk_sel")
     MAINDISK=$(echo "$MAINDISK" | xargs)  # trim whitespace
 
     if [ -z "$MAINDISK" ]; then
         exit_on_error "No disk selected. Aborting."
     fi
 
-    MOUNTDISK="${MAINDISK}p2"
-    info_box "Disk Selected" "Main disk: $MAINDISK\nPartition layout will use:\n  ${MAINDISK}p1 → EFI (1G)\n  ${MAINDISK}p2 → Btrfs (full)"
+    info_box "Disk Selected" "Main disk: /dev/$MAINDISK\nPartition layout:\n  ${MAINDISK}1 → EFI (1 GB)\n  ${MAINDISK}2 → Btrfs (rest of disk)"
 }
 
 # ── Phase 4: LUKS toggle ────────────────────────────────────────────────────
@@ -678,8 +684,8 @@ USERNAME=""
 
 # Build menu items
 PHASES=(
-    "1" "Prerequisites (network, UEFI)"
-    "2" "Install dialog (if not present)"
+    "1" "Install dialog (if not present)"
+    "2" "Prerequisites (network, UEFI)"
     "3" "Select Main Disk"
     "4" "LUKS Encryption Toggle"
     "5" "Partitioning Options"
