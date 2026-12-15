@@ -1,23 +1,49 @@
-# INSTALLATION
+#!/usr/bin/bash
+# Auto-detect main disk (NVMe or SATA)
+if ls /dev/nvme* &>/dev/null; then
+    MAINDISK=$(ls /dev/nvme* | grep -E 'nvme[0-9]+$' | head -n1)
+else
+    MAINDISK=$(ls /dev/sd* | grep -E 'sd[a-z]$' | head -n1)
+fi
 
-# For convenience, you can use the following variables for automation:
-MAINDISK=/dev/nvme0n1
+if [ -z "$MAINDISK" ]; then
+    echo "ERROR: No bootable disk detected. Aborting." >&2
+    exit 1
+fi
+
 MOUNTDISK="$MAINDISK"p2
 #MOUNTDISK=/dev/mapper/linux # FOR LUKS
 SWAPSPACE=4G
 
-# Verify boot mode - should how 64 for 64-bit UEFI and 32 for 32-bit UEFI
-cat /sys/firmware/efi/fw_platform_size
+# Verify UEFI boot mode (64-bit for most modern systems)
+if [ -d /sys/firmware/efi ]; then
+    BOOT_MODE=$(cat /sys/firmware/efi/fw_platform_size 2>/dev/null)
+    if [ "$BOOT_MODE" = "64" ]; then
+        echo "UEFI boot mode confirmed (64-bit)"
+    else
+        echo "WARNING: Unexpected UEFI boot mode size: $BOOT_MODE. Expecting 64." >&2
+    fi
+else
+    echo "ERROR: Not running in UEFI mode. This script requires UEFI." >&2
+    exit 1
+fi
 
 
 # Verify internet connection
+echo "Checking network interfaces..."
 ip link
-ip a
-ping google.com
+ip addr
+echo "Testing connectivity (3 pings, 5s timeout)..."
+if ping -c 3 -W 5 google.com &>/dev/null; then
+    echo "Internet connection verified."
+else
+    echo "ERROR: No internet connection. Please check your network setup." >&2
+    exit 1
+fi
 
 
-# Synchronise system time
-timedatectl
+# Synchronise system time and enable NTP
+timedatectl set-ntp true
 
 
 # List drives
@@ -25,12 +51,30 @@ lsblk
 
 
 # Partition drives
+# WARNING: This will DESTROY ALL DATA on $MAINDISK!
+echo "Wiping partitions on $MAINDISK..."
 sgdisk -Z $MAINDISK
+if [ $? -ne 0 ]; then
+    echo "ERROR: Failed to wipe disk. Aborting." >&2
+    exit 1
+fi
+
 sgdisk -n1:0:+1G -t1:ef00 -c1:EFI -N2 -t2:8304 -c2:LINUX $MAINDISK # FOR USE OF ENTIRE DISK
+if [ $? -ne 0 ]; then
+    echo "ERROR: Failed to create partitions. Aborting." >&2
+    exit 1
+fi
+echo "Partition table created on $MAINDISK:"
+lsblk "$MAINDISK"
+
 #sgdisk -n1:0:+1G -t1:ef00 -c1:EFI -n2:0:-1T -t2:8304 -c2:LINUX $MAINDISK # FOR LEAVING 1TB AT END
 
 # Format first partition as FAT (for booting)
 mkfs.fat -F32 -n EFI "$MAINDISK"p1
+if [ $? -ne 0 ]; then
+    echo "ERROR: Failed to format EFI partition. Aborting." >&2
+    exit 1
+fi
 
 
 # Enable encryption (optional) and set password, then open encrypted drive and map it to /dev/mapper/linux
@@ -40,24 +84,34 @@ mkfs.fat -F32 -n EFI "$MAINDISK"p1
 
 # Format second partition as BTRFS
 mkfs.btrfs -f -L LINUX $MOUNTDISK
+if [ $? -ne 0 ]; then
+    echo "ERROR: Failed to format btrfs partition. Aborting." >&2
+    exit 1
+fi
 
 
-# Create btrfs subvolumes
+# Create and mount btrfs subvolumes
+echo "Creating btrfs subvolumes..."
 mount $MOUNTDISK /mnt
 btrfs subvolume create /mnt/@
 btrfs subvolume create /mnt/@home
 btrfs subvolume create /mnt/@log
 btrfs subvolume create /mnt/@cache
+
 umount /mnt
-mount -o noatime,ssd,compress=zstd,subvol=@ $MOUNTDISK /mnt
-mkdir /mnt/{efi,home,root,var,.snapshots}
-mount -o noatime,ssd,compress=zstd,subvol=@home $MOUNTDISK /mnt/home
-mkdir /mnt/var/log
-mkdir /mnt/var/cache
-mount -o noatime,ssd,compress=zstd,subvol=@log $MOUNTDISK /mnt/var/log
-mount -o noatime,ssd,compress=zstd,subvol=@cache $MOUNTDISK /mnt/var/cache
+
+# Mount subvolumes with proper options
+mount -o noatime,ssd,discard,compress=zstd,subvol=@ $MOUNTDISK /mnt
+mkdir -p /mnt/{efi,home,var}
+mount -o noatime,ssd,discard,compress=zstd,subvol=@home $MOUNTDISK /mnt/home
+mkdir -p /mnt/var/log /mnt/var/cache
+mount -o noatime,ssd,discard,compress=zstd,subvol=@log $MOUNTDISK /mnt/var/log
+mount -o noatime,ssd,discard,compress=zstd,subvol=@cache $MOUNTDISK /mnt/var/cache
 #btrfs filesystem mkswapfile --size $SWAPSPACE /mnt/swapfile
 mount "$MAINDISK"p1 /mnt/efi
+
+echo "Filesystem layout:"
+lsblk -f
 
 
 # Select local mirrors
@@ -86,7 +140,8 @@ genfstab -U /mnt >> /mnt/etc/fstab
 
 
 # Configure locale & time settings & hostname
-sed -i -e "/^#"en_AU.UTF-8"/s/^#//" /mnt/etc/locale.gen
+# Enable en_AU.UTF-8 locale
+sed -i 's/^#\?en_AU.UTF-8/en_AU.UTF-8/' /mnt/etc/locale.gen
 systemd-firstboot --root /mnt --prompt
 
 
@@ -109,7 +164,13 @@ EDITOR=nano visudo
 
 
 # Boot Configuration
-btrfs subvolume set-default 256 /
+# Set default btrfs subvolume (dynamically find the @ subvolume ID)
+ROOT_SUBVOL=$(btrfs subvolume list /mnt | awk '$NF == "@" {print $1; exit}')
+if [ -z "$ROOT_SUBVOL" ]; then
+    echo "ERROR: Could not find root subvolume '@'. Aborting." >&2
+    exit 1
+fi
+btrfs subvolume set-default "$ROOT_SUBVOL" /mnt
 mkdir /etc/cmdline.d
 echo "rootflags=subvol=@ quiet rw" > /etc/cmdline.d/root.conf
 #echo "quiet rw" > /etc/cmdline.d/root.conf
@@ -121,19 +182,6 @@ nano /etc/mkinitcpio.conf
 nano /etc/mkinitcpio.d/linux.preset
 	#	Uncomment ALL-config, default_uki, default_options, fallback_uki & fallback_options
 	#	Comment default_config, default_image, fallback_config, fallback_image
-
-# Configuring Zram:
-echo "ACTION==\"add\", KERNEL==\"zram0\", ATTR{initstate}==\"0\", ATTR{comp_algorithm}=\"zstd\", ATTR{disksize}=\"$SWAPSPACE\", TAG+=\"systemd\"" >> /etc/udev/rules.d/99-zram.rules
-echo "vm.swappiness = 180
-vm.watermark_boost_factor = 0
-vm.watermark_scale_factor = 125
-vm.page-cluster = 0" >> /etc/sysctl.d/99-vm-zram-parameters.conf
-
-
-# For hibernation only
-VARRESUME=$(findmnt -no UUID -T /swap/swapfile) #Swap UUID
-VAROFFSET=$(btrfs inspect-internal map-swapfile -r /swap/swapfile) #Swap Offset
-echo "resume=UUID=$VARRESUME resume_offset=$VAROFFSET" > /etc/cmdline.d/hibernate.conf
 
 
 # Modify pacman config
@@ -156,6 +204,5 @@ nano /efi/loader/loader.conf
 
 
 # Sync and reboot
-#sync
+sync
 exit
-systemctl reboot --firmware-setup
