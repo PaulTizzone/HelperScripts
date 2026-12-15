@@ -870,8 +870,18 @@ phase_shell_setup() {
         selected+=("$((10#$idx))")  # force base-10
     done
 
+    # Check if an array contains a specific value
+    _array_contains() {
+        local arr_name="$1" val="$2"
+        eval "local arr=(\"\${${arr_name}[@]}\")"
+        for item in "${arr[@]}"; do
+            [ "$item" = "$val" ] && return 0
+        done
+        return 1
+    }
+
     # Enable paccache.timer
-    if [[ "${selected[@]:-}" =~ "0" ]]; then
+    if _array_contains selected "0"; then
         info_box "Enabling paccache.timer" "Running: sudo systemctl enable --now paccache-helper.timer\nPlease wait."
         run_sudo systemctl enable paccache.timer 2>&1 | tee "$TMP_DIR/paccache.log" || true
         run_sudo systemctl start paccache.timer 2>&1 | tee -a "$TMP_DIR/paccache.log" || true
@@ -880,7 +890,7 @@ phase_shell_setup() {
     fi
 
     # Add bash flavour aliases to .bashrc
-    if [[ "${selected[@]:-}" =~ "1" ]]; then
+    if _array_contains selected "1"; then
         local bashrc="/root/.bashrc"
         local flavor_block="
 # === Arch Shell Flavours ===
@@ -1073,7 +1083,6 @@ info_box "Welcome" \
     "Arch Linux Post-Install Configuration Script\n\nThis script will configure your new Arch system interactively using a terminal GUI.\n\nYou can:\n  • Select individual phases from the menu below\n  • Run all phases in sequence\n\nWhat would you like to do?"
 
 # Ask user: menu mode or run-all
-local choice_mode
 choice_mode=$($DIALOG --title "Welcome" --menu \
     "Choose a mode:" \
     10 50 2 \
@@ -1087,7 +1096,7 @@ if [ "$choice_mode" = "all" ]; then
         "All phases will run in sequence.\n\nYou can skip any phase by pressing ESC at the confirmation prompt.\n\nPress OK to begin."
 
     for phase_num in "${!PHASES[@]}"; do
-        local phase_label="${PHASES[$((phase_num + 1))]}"
+        phase_label="${PHASES[$((phase_num + 1))]}"
 
         info_box "Phase ${PHASES[$phase_num]}: $phase_label" \
             "About to run:\n$phase_label\n\nPress OK to begin, or ESC to skip." || continue
@@ -1116,7 +1125,6 @@ if [ "$choice_mode" = "all" ]; then
 elif [ "$choice_mode" = "menu" ]; then
     while true; do
         phase_menu PHASES || break
-        local selected_phase
         selected_phase=$(cat "$TMP_DIR/choice" | xargs)
         [ -z "$selected_phase" ] && break
 
