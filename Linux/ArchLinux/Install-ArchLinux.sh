@@ -578,7 +578,28 @@ EOF
     info_box "Bootloader Config" "Bootloader timeout: ${timeout_input}s\nLoaded from /efi/loader/loader.conf:\n$(cat /efi/loader/loader.conf)"
 }
 
-# ── Phase 15: Review + reboot ────────────────────────────────────────────────
+# ── Phase 15: Fetch Post-Install Script ─────────────────────────────────────
+
+phase_fetch_postinstall() {
+    local GITHUB_BASE="https://raw.githubusercontent.com/PaulTizzone/HelperScripts/main/Linux/ArchLinux"
+    local POSTINSTALL_URL="${GITHUB_BASE}/PostInstall-ArchLinux.sh"
+    local DEST="/root/PostInstall-ArchLinux.sh"
+
+    echo "Fetching Post-Install script from ${POSTINSTALL_URL} ..."
+
+    if ! curl -fSL --connect-timeout 10 --max-time 30 "$POSTINSTALL_URL" -o "$DEST" 2>/dev/null; then
+        log "WARNING: Could not fetch the Post-Install script.\nPlease ensure you have internet connectivity and retry later." >&2
+        return 0  # non-fatal — let user proceed without it
+    fi
+
+    chmod +x "$DEST"
+
+    local filesize
+    filesize=$(wc -c < "$DEST")
+    info_box "Post-Install Script" "Successfully downloaded to ${DEST}\nSize: ${filesize} bytes\n\nThis script will remain available after reboot for manual execution."
+}
+
+# ── Phase 16: Review + reboot ────────────────────────────────────────────────
 
 phase_review_reboot() {
     local review=""
@@ -624,7 +645,8 @@ PHASES=(
     "12" "Boot Config + mkinitcpio"
     "13" "Chroot + Services + Upgrade"
     "14" "Bootloader (loader.conf)"
-    "15" "Review & Reboot"
+    "15" "Fetch Post-Install Script"
+    "16" "Review & Reboot"
 )
 
 # Run phases in sequence, allowing user to skip or stop
@@ -649,6 +671,7 @@ for phase_num in "${!PHASES[@]}"; do
         *"Boot Config"*|"mkinitcpio"*) phase_boot_config; phase_mkinitcpio ;;
         *"Chroot"*)             phase_chroot || break ;;
         *"Bootloader"*)         phase_loader_conf ;;
+        *"Post-Install"*|"Fetch Post"*)   phase_fetch_postinstall ;;
         *"Review"*)             phase_review_reboot && break ;;
     esac
 done
