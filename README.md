@@ -7,6 +7,9 @@
   <a href="#ai-disclaimer"><img src="https://img.shields.io/badge/code-AI--assisted-blueviolet" alt="AI-assisted code"></a>
 </p>
 
+> [!WARNING]
+> Some scripts in this collection (repository) are still under active development and are subject to change, some may even be in a broken or testing stage. These will be highlighted with best effort, however as I am mostly using this as my own personal dumping ground some might be missed. Sorry!
+
 <a id="ai-disclaimer"></a>
 
 > [!IMPORTANT]
@@ -18,9 +21,6 @@
 > Some automations in this collection (repository) were designed to with with NinjaOne RMM and some lines do not exist in PowerShell as they are used by NinjaOne RMM's PowerShell Automations, they are only valid there. These scripts will be housed in a separate "NinjaOne RMM" folder for clarity.
 >
 > All other scripts that aren't RMM based should run without issue via terminal or SSH session and can be factored into RMM Tools / Other Automations.
-
-> [!WARNING]
-> Some scripts in this collection (repository) are still under active development and are subject to change, some may even be in a broken or testing stage. These will be highlighted with best effort, however as I am mostly using this as my own personal dumping ground some might be missed. Sorry!
 
 ## Quick Installation
 
