@@ -8,7 +8,20 @@ DIALOG=$(command -v dialog 2>/dev/null || echo "")
 TMP_DIR=$(mktemp -d /tmp/arch-installer.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
+# ── Helpers & Logging ────────────────────────────────────────────────────────
+
+# Installation log file — /mnt/root/arch-installer.log during live ISO,
+# /root/arch-installer.log inside chroot.
+LOG_FILE="/mnt/root/arch-installer.log"
+
+log_file() {
+    # Append a timestamped line to the install log on disk.
+    local msg="$1"
+    local ts
+    ts=$(date '+%Y-%m-%d %H:%M:%S')
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    echo "[$ts] $msg" >> "$LOG_FILE" 2>/dev/null || true
+}
 
 log() {
     local msg="$1"
@@ -60,6 +73,7 @@ phase_prereqs() {
     if [ ! -d /sys/firmware/efi ]; then
         exit_on_error "Not running in UEFI mode. This script requires UEFI."
     fi
+    log_file "Phase 1: Prerequisites — UEFI confirmed"
     local BOOT_MODE
     BOOT_MODE=$(cat /sys/firmware/efi/fw_platform_size 2>/dev/null)
     if [ "$BOOT_MODE" = "64" ]; then
@@ -95,6 +109,7 @@ phase_install_dialog() {
 phase_disk_select() {
     local disk_list=()
     local idx=0
+    log_file "Phase 3: Disk selection started"
 
     # Collect whole disks (type=disk), skip virtual/network devices
     while IFS=' ' read -r name size type model; do
@@ -165,6 +180,7 @@ phase_partition_options() {
 }
 
 phase_execute_partitioning() {
+    log_file "Phase 5: Executing partitioning on ${MAINDISK}"
     # Wipe disk
     if ! sgdisk -Z "$MAINDISK" &>/dev/null; then
         exit_on_error "Failed to wipe disk. Aborting."
@@ -182,6 +198,7 @@ phase_execute_partitioning() {
         exit_on_error "Failed to create partitions. Aborting."
     fi
 
+    log_file "Phase 5: Partition table created successfully"
     info_box "Partitioning Complete" "Partition table created on $MAINDISK:\n\n$(lsblk -f "$MAINDISK")"
 }
 
@@ -539,6 +556,22 @@ mkinitcpio -P
 # Bootloader
 bootctl install --esp-path=/efi
 
+    # ── Inject one-time .profile hook (runs PostInstall on first root login) ──
+    cat >> /root/.profile << 'PROFILEHOOK'
+
+# ── One-time Post-Install launcher (auto-generates on Arch install) ──
+if [ -z "$_POSTINSTALL_LAUNCHED" ]; then
+    _POSTINSTALL_LAUNCHED=1
+    _FLAG_FILE="/root/.postinstall_done"
+    _SCRIPT="/root/PostInstall-ArchLinux.sh"
+    if [ ! -f "$_FLAG_FILE" ] && [ -x "$_SCRIPT" ]; then
+        bash "$_SCRIPT"
+        touch "$_FLAG_FILE"
+    fi
+    unset _POSTINSTALL_LAUNCHED
+fi
+PROFILEHOOK
+
 echo "=== Chroot setup complete ==="
 CHROOTEOF
 
@@ -613,8 +646,14 @@ phase_review_reboot() {
 
     info_box "Installation Summary" "$review"
 
-    confirm_box "Review complete. Ready to reboot?\n\nWhen ready, the system will sync and reboot.\nRemove the install media before booting." && \
+    local postinstall_path="/root/PostInstall-ArchLinux.sh"
+    [ -f "$postinstall_path" ] && local has_postinstall="YES" || local has_postinstall="NO"
+
+    confirm_box "Review complete. Ready to reboot?\n\n${has_postinstall:+"A Post-Install script has been downloaded."}\nWhen ready, the system will sync and reboot.\nRemove the install media before booting." && \
         echo "reboot" > "$TMP_DIR/action" || return 1
+
+    # Pre-reboot message — instruct user to log in as root on first boot
+    info_box "Next Steps" "On first boot:\n\n  1. Log in as **root**\n  2. The Post-Install script will launch automatically (if downloaded)\n  3. Alternatively, run manually: bash $postinstall_path\n\nThe script configures AUR helpers, desktop enhancements,\nprinting services, and other post-install customizations."
 }
 
 # ── Main Execution Flow ─────────────────────────────────────────────────────
