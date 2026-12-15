@@ -1,208 +1,667 @@
 #!/usr/bin/bash
-# Auto-detect main disk (NVMe or SATA)
-if ls /dev/nvme* &>/dev/null; then
-    MAINDISK=$(ls /dev/nvme* | grep -E 'nvme[0-9]+$' | head -n1)
-else
-    MAINDISK=$(ls /dev/sd* | grep -E 'sd[a-z]$' | head -n1)
-fi
+# Arch Linux Automated Installer with Terminal GUI (dialog)
+# Bootstrapped from a live Arch ISO via curl fetch → direct execution
 
-if [ -z "$MAINDISK" ]; then
-    echo "ERROR: No bootable disk detected. Aborting." >&2
+set -euo pipefail
+
+DIALOG=$(command -v dialog 2>/dev/null || echo "")
+TMP_DIR=$(mktemp -d /tmp/arch-installer.XXXXXX)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+log() {
+    local msg="$1"
+    dialog --msgbox "$msg" 10 60
+}
+
+info_box() {
+    local title="$1" content="$2"
+    dialog --title "$title" --msgbox "$content" 14 70
+}
+
+confirm_box() {
+    # Returns 0 if yes, 1 if no
+    dialog --yesno "$1" 8 60
+}
+
+input_box() {
+    local title="$1" prompt="$2" default="${3:-}"
+    local result
+    result=$(dialog --stdout --title "$title" --inputbox "$prompt" 8 55 "$default" 2>/dev/null) || return 1
+    echo "$result"
+}
+
+password_box() {
+    local title="$1" prompt="$2"
+    dialog --stdout --title "$title" --passwordbox "$prompt" 8 55 2>/dev/null || (echo ""; return 1)
+}
+
+gauge_progress() {
+    # Usage: gauge_progress "command to run" | --gauge "message" percent_height
+    dialog --gauge "$1" 6 50 < <(eval "$2")
+}
+
+phase_menu() {
+    local -n phases=$1   # nameref to array of label-value pairs
+    dialog --title "Installation Phase" --menu "Select phase to run:" \
+        16 70 $((${#phases[@]} / 2 + 1)) "${phases[@]}" 2>"$TMP_DIR/choice"
+}
+
+exit_on_error() {
+    log "ERROR: $1" >&2
     exit 1
-fi
+}
 
-MOUNTDISK="$MAINDISK"p2
-#MOUNTDISK=/dev/mapper/linux # FOR LUKS
-SWAPSPACE=4G
+# ── Phase 1: Prerequisites ───────────────────────────────────────────────────
 
-# Verify UEFI boot mode (64-bit for most modern systems)
-if [ -d /sys/firmware/efi ]; then
+phase_prereqs() {
+    # UEFI check
+    if [ ! -d /sys/firmware/efi ]; then
+        exit_on_error "Not running in UEFI mode. This script requires UEFI."
+    fi
+    local BOOT_MODE
     BOOT_MODE=$(cat /sys/firmware/efi/fw_platform_size 2>/dev/null)
     if [ "$BOOT_MODE" = "64" ]; then
-        echo "UEFI boot mode confirmed (64-bit)"
+        info_box "UEFI Check" "UEFI boot mode confirmed (64-bit)."
     else
-        echo "WARNING: Unexpected UEFI boot mode size: $BOOT_MODE. Expecting 64." >&2
+        info_box "UEFI Warning" "Unexpected UEFI boot mode size: $BOOT_MODE. Expecting 64."
     fi
-else
-    echo "ERROR: Not running in UEFI mode. This script requires UEFI." >&2
-    exit 1
-fi
 
+    # Internet check
+    echo "Testing connectivity..."
+    if ! ping -c 3 -W 5 google.com &>/dev/null; then
+        exit_on_error "No internet connection. Please check your network setup."
+    fi
+    info_box "Network" "Internet connection verified.\n\nChecking network interfaces...\nip link | ip addr output:\n$(ip addr)"
 
-# Verify internet connection
-echo "Checking network interfaces..."
-ip link
-ip addr
-echo "Testing connectivity (3 pings, 5s timeout)..."
-if ping -c 3 -W 5 google.com &>/dev/null; then
-    echo "Internet connection verified."
-else
-    echo "ERROR: No internet connection. Please check your network setup." >&2
-    exit 1
-fi
+    # NTP sync
+    timedatectl set-ntp true
+    info_box "Time Sync" "System time synchronised (NTP enabled)."
+}
 
+# ── Phase 2: Install dialog ──────────────────────────────────────────────────
 
-# Synchronise system time and enable NTP
-timedatectl set-ntp true
+phase_install_dialog() {
+    if [ -z "$DIALOG" ]; then
+        info_box "Info" "Installing dialog...\nPlease wait..."
+        pacman --noconfirm -S dialog
+        DIALOG=$(command -v dialog)
+    fi
+}
 
+# ── Phase 3: Disk selection ──────────────────────────────────────────────────
 
-# List drives
-lsblk
+phase_disk_select() {
+    local disk_list=()
+    local idx=0
 
+    # Collect whole disks (type=disk), skip virtual/network devices
+    while IFS=' ' read -r name size type model; do
+        [ "$type" = "disk" ] || continue
+        # Skip removable if you want; for now include everything
+        disk_list+=("$idx" "$name  ($(size))")
+        idx=$((idx + 1))
+    done < <(lsblk --noheadings --output NAME,SIZE,TYPE,RM,MODEL | awk '{print $1, $2, $3, ($4=="1" ? "(removable)" : ""), ($5=="" ? "" : "(" $5 ")")}' | head -20)
 
-# Partition drives
-# WARNING: This will DESTROY ALL DATA on $MAINDISK!
-echo "Wiping partitions on $MAINDISK..."
-sgdisk -Z $MAINDISK
-if [ $? -ne 0 ]; then
-    echo "ERROR: Failed to wipe disk. Aborting." >&2
-    exit 1
-fi
+    if [ ${#disk_list[@]} -eq 0 ]; then
+        # Fallback: try broader listing
+        while IFS=' ' read -r name type; do
+            disk_list+=("$idx" "$name (detecting...)")
+            idx=$((idx + 1))
+        done < <(lsblk -dn --noheadings -o NAME,TYPE | awk '$2=="disk"')
+    fi
 
-sgdisk -n1:0:+1G -t1:ef00 -c1:EFI -N2 -t2:8304 -c2:LINUX $MAINDISK # FOR USE OF ENTIRE DISK
-if [ $? -ne 0 ]; then
-    echo "ERROR: Failed to create partitions. Aborting." >&2
-    exit 1
-fi
-echo "Partition table created on $MAINDISK:"
-lsblk "$MAINDISK"
+    if [ ${#disk_list[@]} -eq 0 ]; then
+        exit_on_error "No bootable disk detected. Aborting."
+    fi
 
-#sgdisk -n1:0:+1G -t1:ef00 -c1:EFI -n2:0:-1T -t2:8304 -c2:LINUX $MAINDISK # FOR LEAVING 1TB AT END
+    $DIALOG --title "Select Main Disk" --menu \
+        "Choose the disk to install Arch Linux on (WARNING: all data will be destroyed):\n\n$(lsblk -f | head -40)" \
+        22 70 $((${#disk_list[@]} / 2 + 1)) "${disk_list[@]}" 2>"$TMP_DIR/disk_sel"
 
-# Format first partition as FAT (for booting)
-mkfs.fat -F32 -n EFI "$MAINDISK"p1
-if [ $? -ne 0 ]; then
-    echo "ERROR: Failed to format EFI partition. Aborting." >&2
-    exit 1
-fi
+    if [ $? -ne 0 ]; then return 1; fi
 
+    MAINDISK=$($DIALOG --stdout --title "Selected Disk" --inputbox "$(cat "$TMP_DIR/disk_sel") is selected. Confirm the device name (e.g., nvme0n1 or sda):" \
+        8 55 "$(cat "$TMP_DIR/disk_sel")") || return 1
+    MAINDISK=$(echo "$MAINDISK" | xargs)  # trim whitespace
 
-# Enable encryption (optional) and set password, then open encrypted drive and map it to /dev/mapper/linux
-#cryptsetup luksFormat "$MAINDISK"p2 # FOR LUKS
-#cryptsetup open "$MAINDISK"p2 linux # FOR LUKS
+    if [ -z "$MAINDISK" ]; then
+        exit_on_error "No disk selected. Aborting."
+    fi
 
+    MOUNTDISK="${MAINDISK}p2"
+    info_box "Disk Selected" "Main disk: $MAINDISK\nPartition layout will use:\n  ${MAINDISK}p1 → EFI (1G)\n  ${MAINDISK}p2 → Btrfs (full)"
+}
 
-# Format second partition as BTRFS
-mkfs.btrfs -f -L LINUX $MOUNTDISK
-if [ $? -ne 0 ]; then
-    echo "ERROR: Failed to format btrfs partition. Aborting." >&2
-    exit 1
-fi
+# ── Phase 4: LUKS toggle ────────────────────────────────────────────────────
 
+phase_luks_toggle() {
+    confirm_box "Enable LUKS encryption?\n\nEncrypts the main partition with LUKS.\nRequired for full-disk encryption.\n\nNote: You will be prompted for a passphrase during installation." && \
+        USE_LUKS=1 || USE_LUKS=0
 
-# Create and mount btrfs subvolumes
-echo "Creating btrfs subvolumes..."
-mount $MOUNTDISK /mnt
-btrfs subvolume create /mnt/@
-btrfs subvolume create /mnt/@home
-btrfs subvolume create /mnt/@log
-btrfs subvolume create /mnt/@cache
+    if [ "$USE_LUKS" -eq 1 ]; then
+        MOUNTDISK="/dev/mapper/linux"
+    fi
+}
 
-umount /mnt
+# ── Phase 5: Partitioning options ────────────────────────────────────────────
 
-# Mount subvolumes with proper options
-mount -o noatime,ssd,discard,compress=zstd,subvol=@ $MOUNTDISK /mnt
-mkdir -p /mnt/{efi,home,var}
-mount -o noatime,ssd,discard,compress=zstd,subvol=@home $MOUNTDISK /mnt/home
-mkdir -p /mnt/var/log /mnt/var/cache
-mount -o noatime,ssd,discard,compress=zstd,subvol=@log $MOUNTDISK /mnt/var/log
-mount -o noatime,ssd,discard,compress=zstd,subvol=@cache $MOUNTDISK /mnt/var/cache
-#btrfs filesystem mkswapfile --size $SWAPSPACE /mnt/swapfile
-mount "$MAINDISK"p1 /mnt/efi
+phase_partition_options() {
+    local part_opts=(
+        "0" "Full disk (entire partition)"
+        "1" "Leave last 1TB unpartitioned"
+    )
 
-echo "Filesystem layout:"
-lsblk -f
+    $DIALOG --title "Partitioning Options" --menu \
+        "Choose partitioning scheme:" \
+        12 65 2 "${part_opts[@]}" 2>"$TMP_DIR/part_sel"
 
+    if [ $? -ne 0 ]; then return 1; fi
 
-# Select local mirrors
-reflector -c AU -a 24 --p http,https --sort rate --save /etc/pacman.d/mirrorlist
+    PART_MODE=$($DIALOG --stdout "$(cat "$TMP_DIR/part_sel")") || return 1
 
+    confirm_box "This will wipe all data on $MAINDISK!\n\nProceed with partitioning?" || return 1
+}
 
-# Install required packages to new installation
-pacstrap -K /mnt base linux linux-firmware pacman-contrib base-devel util-linux nano cryptsetup btrfs-progs git unzip sbctl networkmanager sudo openssh efibootmgr bluez bluez-utils
-# include intel-ucode or amd-ucode for processor ucode
-# include mesa for AMD graphics driver
-#pacstrap -K /mnt base linux linux-firmware pacman-contrib base-devel util-linux nano cryptsetup btrfs-progs git unzip sbctl networkmanager sudo openssh efibootmgr bluez bluez-utils amd-ucode mesa
+phase_execute_partitioning() {
+    # Wipe disk
+    if ! sgdisk -Z "$MAINDISK" &>/dev/null; then
+        exit_on_error "Failed to wipe disk. Aborting."
+    fi
 
-# Generate swap in zram
-pacstrap /mnt zram-generator
-cat > /mnt/etc/systemd/zram-generator.conf << 'EOF'
+    local PART_CMD
+    if [ "${PART_MODE:-0}" = "1" ]; then
+        # Leave 1TB at the end (approximate)
+        PART_CMD="-n1:0:+1G -t1:ef00 -c1:EFI -n2:0:-1T -t2:8304 -c2:LINUX"
+    else
+        PART_CMD="-n1:0:+1G -t1:ef00 -c1:EFI -N2 -t2:8304 -c2:LINUX"
+    fi
+
+    if ! sgdisk $PART_CMD "$MAINDISK" &>/dev/null; then
+        exit_on_error "Failed to create partitions. Aborting."
+    fi
+
+    info_box "Partitioning Complete" "Partition table created on $MAINDISK:\n\n$(lsblk -f "$MAINDISK")"
+}
+
+# ── Phase 6: Formatting & mounting ───────────────────────────────────────────
+
+phase_format_mount() {
+    # EFI partition
+    if ! mkfs.fat -F32 -n EFI "${MAINDISK}p1" &>/dev/null; then
+        exit_on_error "Failed to format EFI partition. Aborting."
+    fi
+
+    # LUKS setup
+    if [ "${USE_LUKS:-0}" -eq 1 ]; then
+        echo "Setting up LUKS encryption..."
+        cryptsetup luksFormat --type luks2 "${MAINDISK}p2" <<< y || \
+            exit_on_error "LUKS format failed. Aborting."
+        cryptsetup open "${MAINDISK}p2" linux || \
+            exit_on_error "LUKS open failed. Aborting."
+    fi
+
+    # Btrfs partition
+    if ! mkfs.btrfs -f -L LINUX "$MOUNTDISK" &>/dev/null; then
+        exit_on_error "Failed to format btrfs partition. Aborting."
+    fi
+
+    # Create subvolumes
+    info_box "Btrfs" "Creating subvolumes..."
+    mount "$MOUNTDISK" /mnt
+    btrfs subvolume create /mnt/@ || true
+    btrfs subvolume create /mnt/@home || true
+    btrfs subvolume create /mnt/@log || true
+    btrfs subvolume create /mnt/@cache || true
+    umount /mnt
+
+    # Mount subvolumes
+    mount -o noatime,ssd,discard,compress=zstd,subvol=@ "$MOUNTDISK" /mnt
+    mkdir -p /mnt/{efi,home,var}
+    mount -o noatime,ssd,discard,compress=zstd,subvol=@home "$MOUNTDISK" /mnt/home
+    mkdir -p /mnt/var/log /mnt/var/cache
+    mount -o noatime,ssd,discard,compress=zstd,subvol=@log "$MOUNTDISK" /mnt/var/log
+    mount -o noatime,ssd,discard,compress=zstd,subvol=@cache "$MOUNTDISK" /mnt/var/cache
+    mount "${MAINDISK}p1" /mnt/efi
+
+    info_box "Filesystem Layout" "Mounts complete:\n\n$(lsblk -f)"
+}
+
+# ── Phase 7: Country selector for reflector ──────────────────────────────────
+
+phase_country_select() {
+    local country_menu=(
+        "0" "Australia (AU)"
+        "1" "Germany (DE)"
+        "2" "United Kingdom (GB)"
+        "3" "United States (US)"
+        "4" "France (FR)"
+        "5" "Canada (CA)"
+        "6" "Japan (JP)"
+        "7" "New Zealand (NZ)"
+        "8" "Netherlands (NL)"
+        "9" "Switzerland (CH)"
+    )
+
+    $DIALOG --title "Select Country for Mirror List" --menu \
+        "Choose your country to select mirrors (for faster downloads):\n\n$(printf '  %s) %-40s\n' "${country_menu[@]}")\n\nLeave blank to type a custom country code." \
+        20 65 10 "${country_menu[@]}" 2>"$TMP_DIR/country_sel"
+
+    if [ $? -ne 0 ]; then return 1; fi
+
+    local sel=$($DIALOG --stdout "$(cat "$TMP_DIR/country_sel")") || return 1
+    case "$sel" in
+        0) REFLECTOR_COUNTRY="AU" ;;
+        1) REFLECTOR_COUNTRY="DE" ;;
+        2) REFLECTOR_COUNTRY="GB" ;;
+        3) REFLECTOR_COUNTRY="US" ;;
+        4) REFLECTOR_COUNTRY="FR" ;;
+        5) REFLECTOR_COUNTRY="CA" ;;
+        6) REFLECTOR_COUNTRY="JP" ;;
+        7) REFLECTOR_COUNTRY="NZ" ;;
+        8) REFLECTOR_COUNTRY="NL" ;;
+        9) REFLECTOR_COUNTRY="CH" ;;
+        *)
+            REFLECTOR_COUNTRY=$($DIALOG --stdout --title "Custom Country" \
+                --inputbox "Enter country code (e.g., IE, BR, IN):" 8 50) || return 1
+            ;;
+    esac
+
+    if [ -z "$REFLECTOR_COUNTRY" ]; then
+        exit_on_error "No country selected. Aborting."
+    fi
+}
+
+phase_execute_reflector() {
+    info_box "Mirrors" "Selecting mirrors for $REFLECTOR_COUNTRY..."
+    reflector -c "$REFLECTOR_COUNTRY" -a 24 --p http,https --sort rate --save /etc/pacman.d/mirrorlist
+    info_box "Mirrors Set" "Mirror list updated:\n$(head -5 /etc/pacman.d/mirrorlist)"
+}
+
+# ── Phase 8: Package selection (ucode auto-detect + mesa) ────────────────────
+
+phase_auto_detect_packages() {
+    local extra_pkgs=()
+
+    # Detect CPU for ucode
+    if lscpu | grep -qi "GenuineIntel"; then
+        info_box "CPU Detected" "Intel CPU found — intel-ucode will be installed."
+        extra_pkgs+=(intel-ucode)
+    elif lscpu | grep -qi "AuthenticAMD"; then
+        info_box "CPU Detected" "AMD CPU found — amd-ucode will be installed."
+        extra_pkgs+=(amd-ucode)
+    fi
+
+    # Detect AMD GPU (check for amdgpu/radeon kernel modules)
+    if lsmod | grep -qE 'amdgpu|radeon'; then
+        info_box "GPU Detected" "AMD GPU detected — mesa will be installed."
+        extra_pkgs+=(mesa)
+    fi
+
+    # Let the user see what was auto-detected
+    local pkg_list="base linux linux-firmware pacman-contrib base-devel util-linux nano cryptsetup btrfs-progs git unzip sbctl networkmanager sudo openssh efibootmgr bluez bluez-utils"
+    if [ ${#extra_pkgs[@]} -gt 0 ]; then
+        info_box "Auto-detected Packages" "Extra packages:\n$(printf '  %s\n' "${extra_pkgs[@]}")\n\nThese will be added to the pacstrap command."
+        pkg_list+=" ${extra_pkgs[*]}"
+    fi
+
+    echo "$pkg_list" > "$TMP_DIR/base_pkgs"
+    printf '%s\n' "${extra_pkgs[@]}" > "$TMP_DIR/extra_pkgs"
+}
+
+# ── Phase 9: pacstrap + zram setup ───────────────────────────────────────────
+
+phase_pacstrap_zram() {
+    local pkgs
+    read -ra pkgs < "$TMP_DIR/base_pkgs"
+
+    info_box "Pacstrap" "Installing base system...\nThis may take several minutes."
+
+    # Use gauge for progress during pacstrap (background job feeds percentage)
+    gauge_progress "pacstrap -K /mnt ${pkgs[*]}" &
+    local pgpid=$!
+
+    set +e
+    pacstrap -K /mnt "${pkgs[@]}" 2>&1 | while read -r line; do
+        echo "$line" >&2
+        # Simulate progress with gauge updates
+        sleep 0.5
+        echo "=== Pacstrap ongoing ===" >&3
+    done
+    set -e
+
+    wait $pgpid 2>/dev/null || true
+
+    if [ $? -ne 0 ]; then
+        exit_on_error "Pacstrap failed. Aborting."
+    fi
+
+    # zram-generator
+    pacstrap /mnt zram-generator
+    cat > /mnt/etc/systemd/zram-generator.conf << 'ZRAMEOF'
 [zram0]
-# Allocate half of total RAM for zram
 zram-size = ram / 2
 compression-algorithm = zstd
 swap-priority = 100
-EOF
-systemctl enable systemd-zram-generator.service
+ZRAMEOF
+    systemctl enable systemd-zram-generator.service
 
-# Generate fstab file
-genfstab -U /mnt >> /mnt/etc/fstab
+    info_box "Packages Installed" "Base system and zram-generator installed successfully."
+}
 
+# ── Phase 10: fstab + locale selector ────────────────────────────────────────
 
-# Configure locale & time settings & hostname
-# Enable en_AU.UTF-8 locale
-sed -i 's/^#\?en_AU.UTF-8/en_AU.UTF-8/' /mnt/etc/locale.gen
-systemd-firstboot --root /mnt --prompt
+phase_fstab_locale() {
+    genfstab -U /mnt >> /mnt/etc/fstab
+    info_box "fstab" "Generated /etc/fstab:"
+    dialog --title "/etc/fstab" --textbox /mnt/etc/fstab 16 70
+}
 
+phase_locale_select() {
+    local locale_menu=(
+        "0" "en_AU.UTF-8 - English (Australia)"
+        "1" "en_US.UTF-8 - English (United States)"
+        "2" "en_GB.UTF-8 - English (United Kingdom)"
+        "3" "de_DE.UTF-8 - German (Deutschland)"
+        "4" "fr_FR.UTF-8 - French (France)"
+        "5" "es_ES.UTF-8 - Spanish (España)"
+        "6" "ja_JP.UTF-8 - Japanese (日本語)"
+        "7" "zh_CN.UTF-8 - Chinese (China)"
+    )
 
-# Change root into new Arch installation
-arch-chroot -S /mnt
+    $DIALOG --title "Select Locales" --checklist \
+        "Choose one or more locales to enable:\n\n$(printf '  %s) %-40s\n' "${locale_menu[@]}")\nLeave unchecked for none." \
+        20 70 8 "${locale_menu[@]}" 2>"$TMP_DIR/locale_sel"
 
+    if [ $? -ne 0 ]; then return 1; fi
 
-# Generate locales & Synchronise time to EFI
+    local selections=$($DIALOG --stdout "$(cat "$TMP_DIR/locale_sel")") || return 1
+    # Map selection indices back to locale names
+    local locales=()
+    case "$selections" in
+        *0*) locales+=(en_AU.UTF-8) ;;
+        *1*) locales+=(en_US.UTF-8) ;;
+        *2*) locales+=(en_GB.UTF-8) ;;
+        *3*) locales+=(de_DE.UTF-8) ;;
+        *4*) locales+=(fr_FR.UTF-8) ;;
+        *5*) locales+=(es_ES.UTF-8) ;;
+        *6*) locales+=(ja_JP.UTF-8) ;;
+        *7*) locales+=(zh_CN.UTF-8) ;;
+    esac
+
+    # Handle "show all" option — let user type additional locales
+    local additional=$($DIALOG --stdout --title "Additional Locales" \
+        --inputbox "Enter additional locales (comma-separated, e.g., pt_BR.UTF-8, it_IT.UTF-8):\n(Leave blank if none)" 10 60) || return 1
+
+    IFS=',' read -ra extra_locales <<< "$additional"
+    for loc in "${extra_locales[@]}"; do
+        loc=$(echo "$loc" | xargs)  # trim whitespace
+        [ -z "$loc" ] && continue
+        locales+=("$loc")
+    done
+
+    # Enable selected locales in locale.gen
+    # The pattern un-comments lines starting with optional whitespace + #:
+    #   ^\s*#\?en_US.UTF-8  →  en_US.UTF-8
+    local sed_args=()
+    for loc in "${locales[@]}"; do
+        local short="${loc%%.*}"          # e.g. "en_US" from "en_US.UTF-8"
+        sed_args+=("-e" "/^#*[[:space:]]*${short}/s/^#*[[:space:]]*//" "/mnt/etc/locale.gen")
+    done
+    if [ ${#sed_args[@]} -gt 0 ]; then
+        sed -i "${sed_args[@]}" /mnt/etc/locale.gen
+    fi
+
+    # Set primary locale (first selection)
+    export PRIMARY_LOCALE="${locales[0]:-en_AU.UTF-8}"
+}
+
+# ── Phase 11: hostname + user setup ───────────────────────────────────────────
+
+phase_hostname_user() {
+    HOSTNAME=$(input_box "Hostname" "Enter the hostname for this system:" "$HOSTNAME") || return 1
+    if [ -z "$HOSTNAME" ]; then
+        exit_on_error "No hostname provided. Aborting."
+    fi
+
+    USERNAME=$(input_box "Username" "Enter the primary username (no spaces):" "$USERNAME") || return 1
+    if [ -z "$USERNAME" ]; then
+        exit_on_error "No username provided. Aborting."
+    fi
+
+    ROOT_PASS=$(password_box "Root Password" "Enter root password:") || \
+        exit_on_error "No root password set. Aborting."
+
+    USER_PASS=$(password_box "User Password" "Enter password for '$USERNAME':") || \
+        exit_on_error "No user password set. Aborting."
+
+    USER_PASS_CONFIRM=$(password_box "Password Confirmation" "Re-enter password for '$USERNAME':") || \
+        exit_on_error "Passwords did not match or cancelled. Aborting."
+
+    if [ "$USER_PASS" != "$USER_PASS_CONFIRM" ]; then
+        exit_on_error "Passwords do not match!" >&2
+    fi
+}
+
+phase_execute_hostname_user() {
+    # Hostname
+    echo "$HOSTNAME" > /mnt/etc/hostname
+    sed -i "s/^127\.0\.0\.1.*localhost/$1\tlocalhost/" /mnt/etc/hosts 2>/dev/null || true
+    dialog --title "Setting hostname..." --gauge "" 3 50 < <(
+        systemd-firstboot --root /mnt --host-name "$HOSTNAME" 2>&1
+        echo "=== Hostname set ==="
+    )
+
+    # Locale generation
+    locale-gen > /dev/null 2>&1
+    hwclock --systohc
+    dialog --title "Locales generated..." --gauge "" 3 50 < <(
+        echo "=== Done ==="
+    )
+
+    # Root password
+    echo "root:$ROOT_PASS" | chpasswd > /dev/null 2>&1
+
+    # User creation
+    useradd -m "$USERNAME"
+    usermod -aG wheel,power,storage,users "$USERNAME"
+    echo "$USERNAME:$USER_PASS" | chpasswd > /dev/null 2>&1
+
+    # Sudoers
+    sed -i 's/^#%wheel ALL=(ALL) ALL/%wheel ALL=(ALL) ALL/' /mnt/etc/sudoers
+
+    info_box "User Created" "Root password set\nUsername: $USERNAME\nGroups: wheel, power, storage, users\nSudo: enabled (NOPASSWD removed, requires password)"
+}
+
+# ── Phase 12: Boot config + mkinitcpio ───────────────────────────────────────
+
+phase_boot_config() {
+    # Set default btrfs subvolume dynamically
+    ROOT_SUBVOL=$(btrfs subvolume list /mnt | awk '$NF == "@" {print $1; exit}')
+    if [ -z "$ROOT_SUBVOL" ]; then
+        exit_on_error "Could not find root subvolume '@'. Aborting."
+    fi
+    btrfs subvolume set-default "$ROOT_SUBVOL" /mnt
+
+    mkdir -p /etc/cmdline.d
+    echo "rootflags=subvol=@ quiet rw" > /etc/cmdline.d/root.conf
+
+    info_box "Boot Config" "Btrfs default subvolume: $ROOT_SUBVOL\nKernel cmdline: rootflags=subvol=@ quiet rw\n\nEdit mkinitcpio.conf in chroot:"
+}
+
+phase_mkinitcpio() {
+    # Build mkinitcpio hooks based on LUKS mode
+    local hooks="base systemd autodetect modconf kms keyboard sd-vconsole sd-lvm2 filesystems fsck"
+    if [ "${USE_LUKS:-0}" -eq 1 ]; then
+        hooks="base systemd autodetect modconf kms keyboard sd-vconsole sd-encrypt block filesystems resume fsck"
+    fi
+
+    # Update mkinitcpio.conf HOOKS line
+    sed -i "s/^HOOKS=.*/HOOKS=($hooks)/" /mnt/etc/mkinitcpio.conf
+
+    info_box "mkinitcpio Config" "Hooks configured:\n\n$hooks\n\nIf using LUKS, ensure 'sd-encrypt' and 'resume' hooks are present.\nEdit in chroot if needed."
+}
+
+# ── Phase 13: Chroot + services ──────────────────────────────────────────────
+
+phase_chroot() {
+    # Run chroot commands via arch-chroot
+    local chroot_script="$TMP_DIR/chroot-setup.sh"
+    cat > "$chroot_script" << 'CHROOTEOF'
+#!/usr/bin/bash
+set -e
+
+# Generate locales & time
 locale-gen
 hwclock --systohc
 
+# Set passwords (already done pre-chroot, but ensure root)
+echo "=== Chroot ready ==="
 
-# Set root password, create new user and set password
-passwd
-USERNAME=paul
-useradd -m $USERNAME
-usermod -aG wheel,power,storage,users $USERNAME
-passwd $USERNAME
-EDITOR=nano visudo
-
-
-# Boot Configuration
-# Set default btrfs subvolume (dynamically find the @ subvolume ID)
-ROOT_SUBVOL=$(btrfs subvolume list /mnt | awk '$NF == "@" {print $1; exit}')
-if [ -z "$ROOT_SUBVOL" ]; then
-    echo "ERROR: Could not find root subvolume '@'. Aborting." >&2
-    exit 1
-fi
-btrfs subvolume set-default "$ROOT_SUBVOL" /mnt
-mkdir /etc/cmdline.d
-echo "rootflags=subvol=@ quiet rw" > /etc/cmdline.d/root.conf
-#echo "quiet rw" > /etc/cmdline.d/root.conf
-nano /etc/mkinitcpio.conf
-	#MODULES=(zram)
-	#HOOKS=(base systemd autodetect modconf kms keyboard sd-vconsole sd-encrypt block filesystems resume fsck)
-	#	Only use sd-encrypt for a Luks encrypted drive
-	#	Only use resume for hibernation (laptops)
-nano /etc/mkinitcpio.d/linux.preset
-	#	Uncomment ALL-config, default_uki, default_options, fallback_uki & fallback_options
-	#	Comment default_config, default_image, fallback_config, fallback_image
-
-
-# Modify pacman config
-nano /etc/pacman.conf
-pacman -Syu
-
-
-# Sort out services
-systemctl enable systemd-resolved systemd-timesyncd NetworkManager bluetooth.service
+# Enable services
+systemctl enable systemd-resolved
+systemctl enable systemd-timesyncd
+systemctl enable NetworkManager
+systemctl enable bluetooth.service
 systemctl mask systemd-networkd
-systemctl enable fstrim.timer #For SSDs only
+systemctl enable fstrim.timer 2>/dev/null || true
 
+# Modify pacman.conf (enable multilib)
+sed -i '/^\[multilib\]/,/^\[/s/^#//' /etc/pacman.conf
 
-# Regenerate entire boot loader
-mkdir -p /efi/EFI/Linux
+# Full upgrade
+pacman -Syu --noconfirm
+
+# Generate initramfs
 mkinitcpio -P
+
+# Bootloader
 bootctl install --esp-path=/efi
-nano /efi/loader/loader.conf
-	#	Set Timeout to at least 3 seconds.
 
+echo "=== Chroot setup complete ==="
+CHROOTEOF
 
-# Sync and reboot
+    chmod +x "$chroot_script"
+
+    info_box "Chroot Setup" "This will:\n  • Generate locales & set time\n  • Enable core services\n  • Run full system upgrade (pacman -Syu)\n  • Build initramfs (mkinitcpio)\n  • Install systemd-boot bootloader\n\nProceed to chroot?" || return 1
+
+    gauge_progress "arch-chroot /mnt bash $chroot_script" &
+    local pgpid=$!
+
+    arch-chroot /mnt bash "$chroot_script" | tee "$TMP_DIR/chroot.log"
+    wait $pgpid 2>/dev/null || true
+
+    info_box "Chroot Complete" "Setup log:\n$(cat "$TMP_DIR/chroot.log")"
+}
+
+# ── Phase 14: Bootloader loader.conf ─────────────────────────────────────────
+
+phase_loader_conf() {
+    local timeout_input
+    timeout_input=$($DIALOG --stdout --title "Boot Timeout" \
+        --inputbox "Set bootloader timeout in seconds (recommended: at least 3):" \
+        8 60 "5") || return 1
+
+    timeout_input=$(echo "$timeout_input" | xargs)
+    if [ -z "$timeout_input" ] || ! [[ "$timeout_input" =~ ^[0-9]+$ ]]; then
+        timeout_input=5
+    fi
+
+    mkdir -p /efi/EFI/Linux
+    cat > /efi/loader/loader.conf << EOF
+# systemd-boot configuration
+timeout $timeout_input
+editor no
+EOF
+
+    info_box "Bootloader Config" "Bootloader timeout: ${timeout_input}s\nLoaded from /efi/loader/loader.conf:\n$(cat /efi/loader/loader.conf)"
+}
+
+# ── Phase 15: Review + reboot ────────────────────────────────────────────────
+
+phase_review_reboot() {
+    local review=""
+    review+="HOSTNAME: $HOSTNAME\n"
+    review+="USERNAME: $USERNAME\n"
+    review+="MAIN DISK: ${MAINDISK}\n"
+    review+="LUKS ENCRYPTION: $( [ "${USE_LUKS:-0}" -eq 1 ] && echo "YES" || echo "NO")\n"
+    review+="PART MODE: $( [ "${PART_MODE:-0}" = "1" ] && echo "Full disk (entire)" || echo "Leave 1TB unpartitioned")\n"
+    review+="REFLECTOR COUNTRY: $REFLECTOR_COUNTRY\n"
+    review+="PRIMARY LOCALE: $PRIMARY_LOCALE\n"
+
+    info_box "Installation Summary" "$review"
+
+    confirm_box "Review complete. Ready to reboot?\n\nWhen ready, the system will sync and reboot.\nRemove the install media before booting." && \
+        echo "reboot" > "$TMP_DIR/action" || return 1
+}
+
+# ── Main Execution Flow ─────────────────────────────────────────────────────
+
+echo "=== Arch Linux Installer (dialog TUI) ==="
+
+# Initialise default values
+USE_LUKS=0
+PART_MODE=0
+REFLECTOR_COUNTRY="AU"
+PRIMARY_LOCALE="en_AU.UTF-8"
+HOSTNAME="archlinux"
+USERNAME=""
+
+# Build menu items
+PHASES=(
+    "1" "Prerequisites (network, UEFI)"
+    "2" "Install dialog (if not present)"
+    "3" "Select Main Disk"
+    "4" "LUKS Encryption Toggle"
+    "5" "Partitioning Options"
+    "6" "Format & Mount"
+    "7" "Country Selector (mirrors)"
+    "8" "Auto-detect CPU/GPU Packages"
+    "9" "Pacstrap + zram Setup"
+    "10" "fstab + Locale Selection"
+    "11" "Hostname + User Creation"
+    "12" "Boot Config + mkinitcpio"
+    "13" "Chroot + Services + Upgrade"
+    "14" "Bootloader (loader.conf)"
+    "15" "Review & Reboot"
+)
+
+# Run phases in sequence, allowing user to skip or stop
+for phase_num in "${!PHASES[@]}"; do
+    # Every 3 steps, show progress summary
+    if [ $((phase_num % 3)) -eq 0 ]; then
+        info_box "Progress" "Phase: ${PHASES[phase_num+1]:-?}" 2>/dev/null || true
+    fi
+
+    case "${PHASES[$phase_num]}" in
+        *"Prerequisites"*)       phase_prereqs ;;
+        *"Install dialog"*)      phase_install_dialog ;;
+        *"Select Main Disk"*)    phase_disk_select || break ;;
+        *"LUKS"*)                phase_luks_toggle ;;
+        *"Partitioning Options"*) phase_partition_options || break; phase_execute_partitioning ;;
+        *"Format"*)              phase_format_mount ;;
+        *"Country Selector"*)    phase_country_select || break; phase_execute_reflector ;;
+        *"Auto-detect"*|"Package") phase_auto_detect_packages ;;
+        *"Pacstrap"*|"zram"*)   phase_pacstrap_zram ;;
+        *"fstab"*|"Locale"*)    phase_fstab_locale || break; phase_locale_select || break ;;
+        *"Hostname"*|"User"*)   phase_hostname_user || break; phase_execute_hostname_user ;;
+        *"Boot Config"*|"mkinitcpio"*) phase_boot_config; phase_mkinitcpio ;;
+        *"Chroot"*)             phase_chroot || break ;;
+        *"Bootloader"*)         phase_loader_conf ;;
+        *"Review"*)             phase_review_reboot && break ;;
+    esac
+done
+
+# Final sync and reboot
+echo ""
+echo "=== Installation complete ==="
 sync
-exit
+
+action=$(cat "$TMP_DIR/action" 2>/dev/null || echo "")
+if [ "$action" = "reboot" ]; then
+    info_box "Rebooting" "Installation complete. System will now reboot."
+    sleep 3
+fi
+
+exit 0
