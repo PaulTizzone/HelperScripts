@@ -4,8 +4,6 @@
   <a href="https://github.com/PaulTizzone/HelperScripts/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/PaulTizzone/HelperScripts/lint.yml?branch=main&label=Lint" alt="Lint"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/PaulTizzone/HelperScripts" alt="GPL-3.0 licence"></a>
   <a href="https://github.com/PaulTizzone/HelperScripts/commits/main"><img src="https://img.shields.io/github/last-commit/PaulTizzone/HelperScripts" alt="Last commit"></a>
-</p>
-<p align="center">
   <a href="#ai-disclaimer"><img src="https://img.shields.io/badge/code-AI--assisted-blueviolet" alt="AI-assisted code"></a>
 </p>
 
