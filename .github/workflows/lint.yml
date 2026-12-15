@@ -1,0 +1,83 @@
+name: Lint
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bash:
+    name: Bash (syntax + ShellCheck)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Syntax check (bash -n)
+        run: |
+          mapfile -t files < <(git ls-files '*.sh')
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No shell scripts found."
+            exit 0
+          fi
+          status=0
+          for f in "${files[@]}"; do
+            echo "Checking $f"
+            bash -n "$f" || status=1
+          done
+          exit "$status"
+
+      - name: ShellCheck (errors fail the build)
+        run: |
+          mapfile -t files < <(git ls-files '*.sh')
+          [ "${#files[@]}" -eq 0 ] && exit 0
+          shellcheck --severity=error "${files[@]}"
+
+      - name: ShellCheck (warnings, informational only)
+        continue-on-error: true
+        run: |
+          mapfile -t files < <(git ls-files '*.sh')
+          [ "${#files[@]}" -eq 0 ] && exit 0
+          shellcheck --severity=warning "${files[@]}"
+
+  powershell:
+    name: PowerShell (parse + PSScriptAnalyzer)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Parse check
+        shell: pwsh
+        run: |
+          $files = git ls-files '*.ps1' '*.psm1' '*.psd1'
+          if (-not $files) { Write-Host 'No PowerShell scripts found.'; exit 0 }
+          $failed = $false
+          foreach ($f in $files) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $f), [ref]$tokens, [ref]$errors)
+            if ($errors) {
+              $failed = $true
+              foreach ($e in $errors) {
+                Write-Host "::error file=$f,line=$($e.Extent.StartLineNumber)::$($e.Message)"
+              }
+            } else {
+              Write-Host "OK: $f"
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $files = git ls-files '*.ps1' '*.psm1' '*.psd1'
+          if (-not $files) { Write-Host 'No PowerShell scripts found.'; exit 0 }
+          $results = $files | ForEach-Object { Invoke-ScriptAnalyzer -Path $_ -Severity Error, Warning }
+          if ($results) {
+            $results | Format-Table -AutoSize RuleName, Severity, ScriptName, Line, Message
+            if ($results | Where-Object Severity -eq 'Error') { exit 1 }
+          }

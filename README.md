@@ -1,10 +1,16 @@
 # HelperScripts
 
 <p align="center">
-  <img src="https://img.shields.io/badge/%F0%9F%A4%AC_AI_Assisted-32CD32?style=for-the-badge" alt="AI Assisted">
+  <a href="https://github.com/PaulTizzone/HelperScripts/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/PaulTizzone/HelperScripts/lint.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=Lint" alt="Lint status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/PaulTizzone/HelperScripts?style=for-the-badge&color=blue" alt="License: GPL-3.0"></a>
+  <img src="https://img.shields.io/badge/AI%20Assisted-Qwen%20%2B%20Claude-8A2BE2?style=for-the-badge&logo=anthropic&logoColor=white" alt="AI Assisted: Qwen and Claude">
+  <img src="https://img.shields.io/badge/Bash-4EAA25?style=for-the-badge&logo=gnubash&logoColor=white" alt="Bash">
+  <img src="https://img.shields.io/badge/PowerShell-5391FE?style=for-the-badge&logo=powershell&logoColor=white" alt="PowerShell">
+  <img src="https://img.shields.io/github/last-commit/PaulTizzone/HelperScripts?style=for-the-badge" alt="Last commit">
 </p>
 
-> **Disclaimer:** The scripts in this repository were human-written and AI-refactored/optimised. Some AI tools — namely Qwen and Claude — were used for script enhancements and optimisations.
+> [!IMPORTANT]
+> **AI Disclaimer:** The scripts in this repository were human-written and AI-refactored/optimised. Some AI tools — namely Qwen and Claude — were used for script enhancements and optimisations.
 
 ## Quick Installation
 
