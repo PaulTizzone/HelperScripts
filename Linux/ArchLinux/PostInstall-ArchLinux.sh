@@ -924,7 +924,7 @@ alias ls='ls --color=auto'
     fi
 
     # Add zsh flavour aliases to .zshrc
-    if [[ "${selected[@]:-}" =~ "2" ]] && command -v zsh &>/dev/null; then
+    if _array_contains selected "2" && command -v zsh &>/dev/null; then
         local current_user
         current_user=$(whoami)
         local user_home
