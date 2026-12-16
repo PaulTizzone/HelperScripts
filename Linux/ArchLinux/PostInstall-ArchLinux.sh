@@ -2,1144 +2,732 @@
 # ============================================================================
 # Post-Install Configuration Script for Arch Linux
 # ============================================================================
-# Runs after first boot to configure Secure Boot, desktop environment,
-# optional services, and shell customisations.
-# Uses dialog terminal GUI for interactive configuration throughout.
+# Runs after first boot (as root) on a system built by Install-ArchLinux.sh:
+#   systemd-boot + mkinitcpio Unified Kernel Images on /efi, btrfs,
+#   optionally LUKS2 (sd-encrypt, kernel cmdline in /etc/cmdline.d/root.conf),
+#   with sbctl, git, base-devel, pacman-contrib and sudo already installed.
 #
-# This script is fetched by Install-ArchLinux.sh during installation and
-# placed in /root/PostInstall-ArchLinux.sh for manual execution after reboot.
-# ============================================================================
+# Phases: Secure Boot, LUKS+TPM2, Plasma, AUR helper, zsh, firewall,
+#         printing, shell tweaks, summary.
+#
+# NOTE: 'set -e' is intentionally NOT used. dialog returns non-zero when the user
+# presses Back/Esc, which is normal flow here. Failures are checked explicitly.
 
-set -euo pipefail
+set -uo pipefail
 
-# ── Globals ──────────────────────────────────────────────────────────────────
+# ── Configuration (tweak here) ───────────────────────────────────────────────
+DLG_H=35            # height of every dialog window
+DLG_W=120           # width of every dialog window
+DLG_LIST_H=12       # visible rows inside menus / checklists (must fit in DLG_H)
+BACKTITLE="Arch Linux Post-Install"
 
-DIALOG=$(command -v dialog 2>/dev/null || echo "")
+LOG_FILE="/root/arch-postinstall.log"
+DONE_FILE="/root/.postinstall_done"           # checked by the installer's login hook
+SUDOERS_TMP="/etc/sudoers.d/99-postinstall-tmp"
+EFI_GUID="8be4df61-93ca-11d2-aa0d-00e07c027f31"
+SBCTL_DIR="/var/lib/sbctl/keys"
+CMDLINE_FILE="/etc/cmdline.d/root.conf"
+
+PHASES=(
+    "1" "Secure Boot (sbctl keys, signing, enrolment)"
+    "2" "LUKS + TPM2 auto-unlock"
+    "3" "KDE Plasma desktop"
+    "4" "AUR helper (paru / yay)"
+    "5" "zsh + Oh My Zsh"
+    "6" "Firewall (UFW / GUFW)"
+    "7" "Printing (CUPS)"
+    "8" "Shell tweaks & paccache.timer"
+    "9" "Summary & reboot"
+)
+
+usage() {
+    echo "Usage: $0 [--phase <n> | --all | --help]"
+    echo ""
+    echo "  --phase, -p <n>   Run a single phase"
+    echo "  --all, -a         Run every phase in order"
+    echo "  (no option)       Show the phase menu"
+    echo ""
+    echo "Phases:"
+    local i
+    for ((i = 0; i < ${#PHASES[@]}; i += 2)); do
+        printf "  %s) %s\n" "${PHASES[i]}" "${PHASES[i+1]}"
+    done
+}
+
+case "${1:-}" in
+    --help|-h) usage; exit 0 ;;
+esac
+
+# ── Bootstrap ────────────────────────────────────────────────────────────────
+if [ "$EUID" -ne 0 ]; then
+    echo "ERROR: run as root." >&2
+    exit 1
+fi
+
+if ! command -v dialog &>/dev/null; then
+    echo "Installing 'dialog' package... (required for TUI)"
+    pacman -S --needed --noconfirm dialog || {
+        echo "ERROR: Failed to install dialog." >&2
+        exit 1
+    }
+fi
+
 TMP_DIR=$(mktemp -d /tmp/arch-postinstall.XXXXXX)
-trap 'rm -rf "$TMP_DIR"' EXIT
+cleanup() {
+    rm -f "$SUDOERS_TMP"
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
-# User-facing choices (set by interactive prompts below)
-INSTALL_PARU=0
-INSTALL_YAY=0
-INSTALL_ZSH=0
-ZSH_PLUGINS=(false false false false false false)  # autosuggest, syntax, z, history-substring, command-history, powerlevel10k
-INSTALL_UFW=0
-INSTALL_GUFW=0
-INSTALL_CUPS=0
+SYSTEM_SYNCED=0
+TARGET_USER=""
+TARGET_HOME=""
 
-# Auto-detected values
-LUKS_ENABLED=0
-SECBOOT_STATUS=""     # "enabled", "disabled-setup-mode", "disabled-unconfigured", "unknown"
-SBCTL_CONTROLLING=0
+# ── Dialog wrappers (all windows use DLG_H x DLG_W) ──────────────────────────
+
+_dialog() {
+    dialog --backtitle "$BACKTITLE" --cr-wrap --no-collapse --cancel-label "Back" "$@"
+}
+
+msg()      { _dialog --title "$1" --msgbox "$2" "$DLG_H" "$DLG_W"; }
+yesno()    { _dialog --title "$1" --yesno "$2" "$DLG_H" "$DLG_W"; }
+input()    { _dialog --stdout --title "$1" --inputbox "$2" "$DLG_H" "$DLG_W" "${3:-}"; }
+password() { _dialog --stdout --title "$1" --passwordbox "$2" "$DLG_H" "$DLG_W"; }
+# menu TITLE TEXT DEFAULT_TAG tag item tag item ...
+menu()     { _dialog --stdout --title "$1" --default-item "$3" --menu "$2" "$DLG_H" "$DLG_W" "$DLG_LIST_H" "${@:4}"; }
+# checklist TITLE TEXT tag item on|off ...   (prints one selected tag per line)
+checklist() { _dialog --stdout --separate-output --title "$1" --checklist "$2" "$DLG_H" "$DLG_W" "$DLG_LIST_H" "${@:3}"; }
+
+# show_text TITLE CONTENT — scrollable viewer for long output
+show_text() {
+    printf '%s\n' "$2" > "$TMP_DIR/view.txt"
+    _dialog --title "$1" --textbox "$TMP_DIR/view.txt" "$DLG_H" "$DLG_W"
+}
+
+# run_logged TITLE cmd args... — run a command, stream output into a dialog
+# programbox and the log, and return the command's real exit status.
+run_logged() {
+    local title="$1"; shift
+    rm -f "$TMP_DIR/rc"
+    {
+        if "$@" 2>&1 < /dev/null; then echo 0 > "$TMP_DIR/rc"; else echo $? > "$TMP_DIR/rc"; fi
+    } | tee -a "$LOG_FILE" | _dialog --title "$title" --programbox "$DLG_H" "$DLG_W"
+    local rc
+    rc=$(cat "$TMP_DIR/rc" 2>/dev/null || echo 1)
+    return "$rc"
+}
+
+log_file() { echo "[$(date '+%F %T')] $*" >> "$LOG_FILE"; }
+
+# fail MSG — show an error and log it. Caller then does 'return 1'.
+fail() {
+    log_file "ERROR: $1"
+    msg "Error" "$1"
+    return 1
+}
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
-log() {
-    local msg="$1"
-    dialog --msgbox "$msg" 10 60
+# Bring the system up to date once per run, then install packages.
+sync_system() {
+    [ "$SYSTEM_SYNCED" -eq 1 ] && return 0
+    run_logged "Updating system" pacman -Syu --noconfirm || return 1
+    SYSTEM_SYNCED=1
 }
 
-info_box() {
-    local title="$1" content="$2"
-    dialog --title "$title" --msgbox "$content" 14 70
+# pac PKG... — install packages (skips ones already installed)
+pac() {
+    sync_system || { fail "System update failed. See $LOG_FILE."; return 1; }
+    run_logged "Installing: $*" pacman -S --needed --noconfirm "$@" \
+        || { fail "Failed to install: $*\n\nSee $LOG_FILE."; return 1; }
 }
 
-confirm_box() {
-    # Returns 0 if yes, 1 if no
-    dialog --yesno "$1" 8 60
+# Pick the normal (non-root) user that user-level changes are applied to.
+pick_user() {
+    [ -n "$TARGET_USER" ] && return 0
+    local users=() name uid home
+    while IFS=: read -r name _ uid _ _ home _; do
+        [ "$uid" -ge 1000 ] && [ "$uid" -lt 60000 ] && [ -d "$home" ] && users+=("$name")
+    done < <(getent passwd)
+
+    case ${#users[@]} in
+        0) fail "No normal user account found. Create one first (useradd -m -G wheel NAME)."; return 1 ;;
+        1) TARGET_USER="${users[0]}" ;;
+        *)
+            local items=() u
+            for u in "${users[@]}"; do items+=("$u" "$u"); done
+            TARGET_USER=$(menu "Target User" "Which user should be configured?" "${users[0]}" "${items[@]}") \
+                || { TARGET_USER=""; return 1; }
+            ;;
+    esac
+    TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
 }
 
-input_box() {
-    local title="$1" prompt="$2" default="${3:-}"
-    local result
-    result=$(dialog --stdout --title "$title" --inputbox "$prompt" 8 55 "$default" 2>/dev/null) || return 1
-    echo "$result"
+# as_user CMD... — run a command as the target user with a correct environment
+as_user() {
+    runuser -u "$TARGET_USER" -- env HOME="$TARGET_HOME" USER="$TARGET_USER" LOGNAME="$TARGET_USER" "$@"
 }
 
-password_box() {
-    local title="$1" prompt="$2"
-    dialog --stdout --title "$title" --passwordbox "$prompt" 8 55 2>/dev/null || (echo ""; return 1)
+# Temporary passwordless sudo so makepkg can install deps non-interactively.
+grant_nopasswd() {
+    echo "$TARGET_USER ALL=(ALL:ALL) NOPASSWD: ALL" > "$SUDOERS_TMP"
+    chmod 440 "$SUDOERS_TMP"
+    visudo -cf "$SUDOERS_TMP" &>/dev/null || { rm -f "$SUDOERS_TMP"; return 1; }
 }
+revoke_nopasswd() { rm -f "$SUDOERS_TMP"; }
 
-gauge_progress() {
-    # Usage: gauge_progress "display message" "shell command"
-    dialog --gauge "$1" 6 50 < <(eval "$2")
+# efi_flag SecureBoot|SetupMode — prints 1, 0 or "unknown"
+efi_flag() {
+    local f="/sys/firmware/efi/efivars/$1-$EFI_GUID"
+    [ -r "$f" ] || { echo unknown; return; }
+    od -An -tu1 -j4 -N1 "$f" | tr -d ' \n'
 }
+flag_text() { case "$1" in 1) echo Yes ;; 0) echo No ;; *) echo unknown ;; esac; }
 
-phase_menu() {
-    local -n phases=$1
-    dialog --title "Post-Install Configuration" \
-        --menu "Select phase to run:" \
-        16 70 $((${#phases[@]} / 2 + 1)) "${phases[@]}" 2>"$TMP_DIR/choice"
-}
-
-exit_on_error() {
-    log "ERROR: $1" >&2
+# Called after anything that makes the machine need a reboot that interrupts
+# the run. Exit non-zero so the installer's login hook re-launches us next time.
+reboot_and_exit() {
+    sync
+    "$@"
     exit 1
 }
 
-run_sudo() {
-    # Wrapper that logs output and returns the last line (useful for sbctl status)
-    local output
-    output=$(sudo "$@" 2>&1) || true
-    echo "$output"
+# ============================================================================
+# PHASE 1: Secure Boot (sbctl)
+# ============================================================================
+
+# Sign every boot binary sbctl knows about (idempotent, uses -s so sbctl's
+# pacman hook re-signs them on future updates).
+sb_sign_all() {
+    [ -f "$SBCTL_DIR/db/db.key" ] || return 1
+    local files=() f
+    for f in /efi/EFI/systemd/systemd-bootx64.efi /efi/EFI/BOOT/BOOTX64.EFI /efi/EFI/Linux/*.efi; do
+        [ -f "$f" ] && files+=("$f")
+    done
+    while IFS= read -r f; do
+        [ -f "$f" ] || continue
+        printf '%s\n' "${files[@]}" | grep -qxF -- "$f" || files+=("$f")
+    done < <(sbctl verify 2>&1 | sed -n 's/^.*✗ \(\/[^ ]*\) is not signed.*/\1/p')
+
+    [ ${#files[@]} -gt 0 ] || return 0
+    run_logged "Signing EFI binaries" bash -c '
+        rc=0
+        for f in "$@"; do echo "Signing $f"; sbctl sign -s "$f" || rc=1; done
+        exit $rc' _ "${files[@]}"
 }
 
-# ============================================================================
-# PHASE 1: Secure Boot Detection & Setup
-# ============================================================================
+phase_secureboot() {
+    if [ ! -d /sys/firmware/efi ]; then
+        msg "Secure Boot" "This system was not booted in UEFI mode. Secure Boot setup is not possible."
+        return 0
+    fi
+    command -v sbctl &>/dev/null || pac sbctl || return 1
 
-phase_secureboot_check() {
-    info_box "Phase 1: Secure Boot Check" \
-        "This phase will:\n\n  • Detect current Secure Boot status\n  • Check if sbctl is managing keys\n  • Guide key creation and enrollment if needed\n  • Offer to reboot into UEFI Setup Mode if required"
+    local sb setup have_keys=0
+    sb=$(efi_flag SecureBoot)
+    setup=$(efi_flag SetupMode)
+    [ -f "$SBCTL_DIR/db/db.key" ] && have_keys=1
 
-    # Attempt to read sbctl status
-    info_box "Checking sbctl..." "Running: sudo sbctl status"
-    SECBOOT_STATUS=$(run_sudo sbctl status 2>/dev/null | head -1) || true
-    SECBOOT_STATUS=$(echo "$SECBOOT_STATUS" | xargs)  # trim
+    yesno "Secure Boot" "Current state:\n\n  Secure Boot enabled:  $(flag_text "$sb")\n  Firmware Setup Mode:  $(flag_text "$setup")\n  sbctl keys created:   $([ "$have_keys" -eq 1 ] && echo Yes || echo No)\n\nThis phase will:\n  1. Create sbctl keys (if missing)\n  2. Sign the bootloader and the Unified Kernel Images\n  3. Enrol the keys (with Microsoft keys, needed by many GPUs) if the\n     firmware is in Setup Mode\n\nProceed?" || return 0
 
-    if [ -z "$SECBOOT_STATUS" ]; then
-        SECBOOT_STATUS="unknown"
+    if [ "$have_keys" -eq 0 ]; then
+        run_logged "Creating Secure Boot keys" sbctl create-keys \
+            || { fail "sbctl create-keys failed. See $LOG_FILE."; return 1; }
     fi
 
-    info_box "Secure Boot Status" "Detected status:\n$SECBOOT_STATUS"
+    sb_sign_all || msg "Signing" "Some files could not be signed. Check $LOG_FILE.\n\nThe next step may leave the system unbootable under Secure Boot unless this is resolved."
 
-    case "$SECBOOT_STATUS" in
-        *"enabled"*)
-            # SecureBoot is enabled — check if sbctl is controlling
-            if run_sudo sbctl verify 2>/dev/null | grep -qi "verified"; then
-                SBCTL_CONTROLLING=1
-                info_box "Secure Boot" \
-                    "Secure Boot is enabled and sbctl appears to be managing keys.\n\nSystem is already properly configured for Secure Boot."
-                return 0
-            fi
-
-            # Enabled but not via sbctl — offer setup
-            local answer
-            confirm_box "Secure Boot is enabled but sbctl is not managing keys.\n\nWould you like to set up sbctl key management now?" && \
-                answer=0 || answer=1
-
-            if [ "$answer" -eq 0 ]; then
-                phase_secureboot_setup_sbctl
-            else
-                info_box "Skipped" "Secure Boot setup was skipped. You can run this phase later."
-            fi
-            ;;
-
-        *"Setup Mode"*|"setup mode"*)
-            # In Setup Mode — need to create and enroll keys
-            info_box "Secure Boot Setup Mode" \
-                "Secure Boot is in Setup Mode.\n\nKeys need to be created and enrolled before Secure Boot can be enabled."
-
-            confirm_box "Would you like to create keys and enroll them now?" && \
-                answer=0 || answer=1
-
-            if [ "$answer" -eq 0 ]; then
-                phase_secureboot_create_keys
-            fi
-            ;;
-
-        *"disabled"*|"Disabled"*)
-            # Secure Boot is disabled — check SB status more precisely
-            local sb_enabled=false
-            if [ -f /sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e07c027f31 ]; then
-                local setup_mode_val=""
-                # Read SetupMode EFI variable (last byte)
-                setup_mode_val=$(xxd -s -1 -l 1 /sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e07c027f31 2>/dev/null | awk '{print $2}') || true
-                if [ "$setup_mode_val" = "01" ]; then
-                    SECBOOT_STATUS="disabled-setup-mode"
-                else
-                    SECBOOT_STATUS="disabled-unconfigured"
+    if [ "$setup" = "1" ]; then
+        if run_logged "Enrolling Secure Boot keys" sbctl enroll-keys -m; then
+            log_file "keys enrolled"
+            if [ "$sb" != "1" ]; then
+                if yesno "Keys Enrolled" "Keys are enrolled and everything is signed.\n\nSecure Boot is still switched off in the firmware. Reboot into the firmware setup now and enable Secure Boot.\n\nReboot to firmware setup?"; then
+                    reboot_and_exit systemctl reboot --firmware-setup
                 fi
-            fi
-
-            info_box "Secure Boot Status" \
-                "Secure Boot is currently DISABLED.\n\nCurrent status: $SECBOOT_STATUS\n\nWould you like to set it up?"
-
-            confirm_box "Set up Secure Boot with sbctl keys?" && \
-                answer=0 || answer=1
-
-            if [ "$answer" -eq 0 ]; then
-                phase_secureboot_create_keys
-            fi
-            ;;
-
-        *)
-            # Unknown state — offer diagnostic + setup path
-            info_box "Secure Boot Status" \
-                "Could not determine Secure Boot status reliably.\n\nDetected: $SECBOOT_STATUS"
-
-            confirm_box "Would you like to set up sbctl anyway? (This will create and enroll keys)" && \
-                answer=0 || answer=1
-
-            if [ "$answer" -eq 0 ]; then
-                phase_secureboot_create_keys
-            fi
-            ;;
-    esac
-}
-
-phase_secureboot_setup_sbctl() {
-    info_box "Setting up sbctl..." "Creating key database and enrolling keys...\nPlease wait."
-
-    run_sudo sbctl create-keys 2>&1 | tee "$TMP_DIR/sbctl-create.log"
-    run_sudo sbctl enroll-keys -m 2>&1 | tee "$TMP_DIR/sbctl-enroll.log"
-
-    # Re-check status
-    SECBOOT_STATUS=$(run_sudo sbctl status 2>/dev/null | head -1) || true
-    SECBOOT_STATUS=$(echo "$SECBOOT_STATUS" | xargs)
-
-    info_box "sbctl Setup Complete" \
-        "New status: $SECBOOT_STATUS\n\nNext, keys for EFI binaries should be signed.\nProceeding to key signing phase..."
-
-    SECBOOT_STATUS="enabled-sbctl-configured"
-}
-
-phase_secureboot_create_keys() {
-    info_box "Creating Secure Boot Keys" \
-        "This will:\n  • Create a new SBCTL key database\n  • Generate PK, KEK, db keys\n  • Enroll them to Secure Boot\n\nPlease wait..."
-
-    local create_log="$TMP_DIR/sbctl-create.log"
-    local enroll_log="$TMP_DIR/sbctl-enroll.log"
-
-    if ! run_sudo sbctl create-keys > "$create_log" 2>&1; then
-        info_box "Key Creation Warning" \
-            "Key creation may have partially failed.\n\nLog:\n$(cat "$create_log")\n\nContinuing anyway — the next step will try to enroll."
-    fi
-
-    if ! run_sudo sbctl enroll-keys -m > "$enroll_log" 2>&1; then
-        # Might fail if not in Setup Mode — that's actually OK for some scenarios
-        info_box "Enrollment Warning" \
-            "Key enrollment had issues. This may be normal if keys were already partially enrolled.\n\nLog:\n$(cat "$enroll_log")\n\nIf you see a reboot prompt later, please follow it."
-    else
-        SBCTL_CONTROLLING=1
-        SECBOOT_STATUS="enabled-sbctl-configured"
-    fi
-
-    # Ask about Setup Mode reboot if needed
-    local sb_mode="01"
-    if [ -f /sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e07c027f31 ]; then
-        sb_mode=$(xxd -s -1 -l 1 /sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e07c027f31 2>/dev/null | awk '{print $2}') || true
-    fi
-
-    if [ "$sb_mode" = "01" ]; then
-        confirm_box \
-            "Your system is still in UEFI Setup Mode.\n\nWould you like to reboot now and enter the firmware setup screen to finalize Secure Boot?" && \
-            answer=0 || answer=1
-
-        if [ "$answer" -eq 0 ]; then
-            info_box "Rebooting..." "System will reboot into UEFI firmware setup.\nPlease enable Secure Boot in your BIOS/UEFI settings."
-            sudo reboot
-            exit 0
-        fi
-    fi
-
-    # Ask about signing EFI binaries even if Setup Mode is cleared
-    confirm_box \
-        "Keys have been created and/or enrolled.\n\nWould you like to sign EFI binaries now?" && \
-        answer=0 || answer=1
-
-    if [ "$answer" -eq 0 ]; then
-        phase_secureboot_sign_keys
-    fi
-}
-
-phase_secureboot_sign_keys() {
-    info_box "Signing EFI Binaries" \
-        "This will sign the following EFI binaries with your Secure Boot key:\n\n  • systemd-bootx64.efi (bootloader)\n  • BOOTX64.EFI (fallback bootloader)\n  • arch-linux.efi (arch kernel loader)\n  • arch-linux-fallback.efi (fallback kernel loader)\n\nPlease wait..."
-
-    # Define EFI paths to sign
-    local efi_paths=(
-        "/efi/EFI/systemd/systemd-bootx64.efi"
-        "/efi/EFI/BOOT/BOOTX64.EFI"
-        "/efi/EFI/Linux/arch-linux.efi"
-        "/efi/EFI/Linux/arch-linux-fallback.efi"
-    )
-
-    local signed=0 failed=0
-    for efi in "${efi_paths[@]}"; do
-        if [ -f "$efi" ]; then
-            info_box "Signing" "Signing: $efi"
-            if sudo sbctl sign -s "$efi" -o "${efi}.signed" 2>&1 | tee -a "$TMP_DIR/sign.log"; then
-                ((signed++)) || true
-            else
-                ((failed++)) || true
-                info_box "Sign Warning" \
-                    "Failed to sign: $efi\n\nThis may be expected if the file is already signed or sbctl keys are not yet established."
+                msg "Secure Boot" "Remember to enable Secure Boot in your firmware setup, then re-run this script to verify."
             fi
         else
-            info_box "Not Found" "EFI file not found — skipping: $efi"
+            fail "sbctl enroll-keys failed. See $LOG_FILE.\n\nIf the firmware reports the keys are immutable or Microsoft keys are required, check 'sbctl status' and retry."
+            return 1
         fi
-    done
-
-    info_box "Signing Complete" \
-        "Signed: $signed\nFailed/skipped: $failed\n\nRe-installing linux kernel to trigger auto-re-signing..."
-
-    # Re-install linux to trigger mkinitcpio post_install hook that auto-signs the new kernel
-    run_sudo pacman -S --noconfirm linux 2>&1 | tee "$TMP_DIR/reinstall.log"
-
-    # Final verification
-    if sudo sbctl verify 2>&1 | tee "$TMP_DIR/verify.log"; then
-        info_box "sbctl Verify" \
-            "Verification complete. Review the log above.\n\n$(cat "$TMP_DIR/verify.log" | tail -20)"
-    fi
-
-    # Final reboot prompt for Secure Boot finalisation
-    local sb_mode="01"
-    if [ -f /sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e07c027f31 ]; then
-        sb_mode=$(xxd -s -1 -l 1 /sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e07c027f31 2>/dev/null | awk '{print $2}') || true
-    fi
-
-    if [ "$sb_mode" = "01" ]; then
-        confirm_box \
-            "Secure Boot is still in Setup Mode.\n\nPlease reboot and enable Secure Boot in your firmware setup screen." && \
-            answer=0 || answer=1
-        if [ "$answer" -eq 0 ]; then
-            sudo reboot
-            exit 0
-        fi
-
-        confirm_box "Skip the reboot and continue with other configuration?" && \
-            info_box "Skipped" "Reboot skipped. You will need to enable Secure Boot manually." || true
+    elif [ "$sb" = "1" ]; then
+        show_text "sbctl verify" "$(sbctl verify 2>&1)"
+        msg "Secure Boot" "Secure Boot is enabled and boot binaries have been signed.\n\nThe sbctl pacman hook keeps future kernel and bootloader updates signed automatically."
     else
-        info_box "Secure Boot" \
-            "Secure Boot setup complete!\n\nKeys created, enrolled, and EFI binaries signed.\nThe system should boot securely once sbctl verify passes."
-    fi
-
-    SECBOOT_STATUS="enabled-signed"
-}
-
-# ============================================================================
-# PHASE 2: LUKS + TPM Auto-Enrollment
-# ============================================================================
-
-phase_luks_tpm_check() {
-    # Check if LUKS is enabled by looking at /etc/crypttab, /proc/mounts, or lsblk
-    LUKS_ENABLED=0
-
-    # Method 1: Check crypttab for dm-crypt entries
-    if [ -f /etc/crypttab ]; then
-        if grep -qE '(luks|crypt|encrypted)' /etc/crypttab 2>/dev/null; then
-            LUKS_ENABLED=1
-        fi
-    fi
-
-    # Method 2: Check /proc/mounts for encrypted root
-    if [ "$LUKS_ENABLED" -eq 0 ]; then
-        if mount | grep -qE 'mapper/' || lsblk -o NAME,FSTYPE | grep -qi 'crypto_LUKS'; then
-            LUKS_ENABLED=1
-        fi
-    fi
-
-    # Method 3: Check cryptsetup.service existence
-    if [ "$LUKS_ENABLED" -eq 0 ]; then
-        if sudo systemctl list-unit-files 'cryptsetup*' 2>/dev/null | grep -q 'enabled'; then
-            LUKS_ENABLED=1
-        fi
-    fi
-
-    if [ "$LUKS_ENABLED" -eq 0 ]; then
-        info_box "LUKS Status" "No LUKS encryption detected.\n\nThis system appears to have an unencrypted disk. Skipping TPM enrollment."
-        return 0
-    fi
-
-    # LUKS is enabled — prompt for TPM enrollment
-    local tpm_present=false
-    if [ -d /sys/class/tpm ] || command -v tpmstatus &>/dev/null; then
-        tpm_present=true
-    elif [ -e /dev/tpm0 ] || [ -e /dev/tpmrm0 ]; then
-        tpm_present=true
-    fi
-
-    local tpm_msg="LUKS encryption detected.\n\nTPM chip present: $tpm_present"
-    if [ "$tpm_present" = "true" ]; then
-        tpm_msg+="\n\nWould you like to enroll your LUKS key in TPM for auto-decrypt on boot?"
-    else
-        tpm_msg+="\n\nNo TPM chip detected. TPM-based auto-decrypt is not available."
-    fi
-
-    confirm_box "$tpm_msg" && \
-        answer=0 || answer=1
-
-    if [ "$answer" -eq 0 ]; then
-        phase_luks_tpm_enroll
-    fi
-}
-
-phase_luks_tpm_enroll() {
-    if ! command -v systemd-cryptenroll &>/dev/null; then
-        info_box "Warning" \
-            "systemd-cryptenroll not found. Installing systemd package that contains it...\n\nPlease wait."
-        run_sudo pacman -S --noconfirm systemd 2>&1 | tee "$TMP_DIR/tpm-install.log"
-    fi
-
-    # Find the LUKS root device — check multiple sources
-    local luks_root=""
-
-    # Try crypttab first
-    if [ -f /etc/crypttab ]; then
-        local crypt_name
-        crypt_name=$(grep -E 'luks|crypt' /etc/crypttab 2>/dev/null | head -1 | awk '{print $1}') || true
-        if [ -n "$crypt_name" ]; then
-            luks_root="/dev/mapper/$crypt_name"
-        fi
-    fi
-
-    # Try lsblk for crypto_LUKS type
-    if [ -z "$luks_root" ]; then
-        local crypt_parent
-        crypt_parent=$(lsblk -no NAME,FSTYPE 2>/dev/null | grep 'crypto_LUKS' | head -1 | awk '{print $1}') || true
-        if [ -n "$crypt_parent" ]; then
-            luks_root="/dev/mapper/${crypt_parent}"
-        fi
-    fi
-
-    # Try mount info for crypt mapper
-    if [ -z "$luks_root" ]; then
-        local mapper_mount
-        mapper_mount=$(mount | grep 'mapper/' | head -1 | awk '{print $1}') || true
-        if [ -n "$mapper_mount" ]; then
-            luks_root="$mapper_mount"
-        fi
-    fi
-
-    # Fallback: ask user
-    if [ -z "$luks_root" ] || [ ! -e "$luks_root" ]; then
-        luks_root=$(input_box "LUKS Device" \
-            "Could not auto-detect the LUKS root device.\n\nPlease enter it manually (e.g., /dev/mapper/linux-root or /dev/nvme0n1p3):") || \
-            { info_box "Skipped" "TPM enrollment skipped — no device specified."; return 0; }
-    fi
-
-    if [ ! -e "$luks_root" ]; then
-        info_box "Error" "Device not found: $luks_root\n\nSkipping TPM enrollment."
-        return 0
-    fi
-
-    info_box "TPM Enrollment" \
-        "Enrolling LUKS key in TPM for device:\n  $luks_root\n\nThis will allow auto-decrypt on boot.\nPlease wait..."
-
-    # Build PCR list — use 0+7 for full hardware integrity check
-    local pcrs="0+7"
-    if confirm_box "Use extended PCR protection (0+7)?\n\nThis adds CPU microcode measurement to the TPM binding.\nRequires boot-restart after kernel/ucode updates." && \
-        answer=0 || answer=1
-    then
-        pcrs="0+2+4+5+7"
-    fi
-
-    # Prompt for LUKS passphrase (needed for initial key slot operation)
-    local luks_pass
-    luks_pass=$(password_box "LUKS Passphrase" \
-        "Enter your LUKS partition passphrase to authorize TPM enrollment:") || {
-        info_box "Skipped" "TPM enrollment skipped — no passphrase provided."
-        return 0
-    }
-
-    if [ -z "$luks_pass" ]; then
-        info_box "Skipped" "No passphrase provided. TPM enrollment cancelled."
-        return 0
-    fi
-
-    # Perform enrollment via expect-like approach with --unlock-key and fd=0
-    local enroll_log="$TMP_DIR/tpm-enroll.log"
-    {
-        echo "$luks_pass"
-        sleep 1
-        echo ""  # confirm with empty (accept first slot)
-    } | sudo systemd-cryptenroll \
-        --tpm2-device=auto \
-        --tpm2-pcrs="$pcrs" \
-        --fido2-device=off \
-        --yubikey-token-path=/dev/null 2>&1 \
-        "$luks_root" > "$enroll_log" 2>&1 || true
-
-    if grep -qiE 'enrolled|success|done' "$enroll_log" 2>/dev/null; then
-        info_box "TPM Enrollment Success" \
-            "LUKS key successfully enrolled in TPM!\n\nDevice: $luks_root\nPCR configuration: $pcrs\n\nYour system will now auto-decrypt on boot."
-    else
-        info_box "TPM Enrollment Warning" \
-            "TPM enrollment may not have completed successfully.\n\nLog contents:\n$(cat "$enroll_log")\n\nYou can try again later with:\n  sudo systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=$pcrs $luks_root"
-    fi
-
-    # Also verify TPM can be set/enrolled if it wasn't already
-    confirm_box "Would you like to verify and prepare the TPM for future use?" && \
-        tpm_answer=0 || tpm_answer=1
-
-    if [ "$tpm_answer" -eq 0 ]; then
-        info_box "TPM Preparation" "Running: sudo tpm2_nvreadpublic or equivalent...\n\nPlease wait."
-        run_sudo tpm2_getcap 2>&1 | tee "$TMP_DIR/tpm-cap.log" || true
-        if [ -s "$TMP_DIR/tpm-cap.log" ]; then
-            info_box "TPM Capabilities" \
-                "TPM capabilities detected. See output above.\n\nYour TPM is ready for further configuration."
-        else
-            info_box "TPM Status" \
-                "Could not read TPM capabilities directly.\n\nThe TPM may be available through systemd-cryptenroll (which already worked)."
+        if yesno "Firmware Not In Setup Mode" "The firmware is in User Mode with Secure Boot off, so keys cannot be enrolled from here.\n\nTo continue:\n  - If your sbctl keys are already enrolled: just enable Secure Boot in the firmware.\n  - Otherwise: in the firmware, clear/erase the Platform Key (or choose 'Reset to Setup Mode'), boot back in and re-run this phase.\n\nReboot to firmware setup now?"; then
+            reboot_and_exit systemctl reboot --firmware-setup
         fi
     fi
 }
 
 # ============================================================================
-# PHASE 3: Install Plasma Desktop Environment
+# PHASE 2: LUKS + TPM2 auto-unlock
 # ============================================================================
 
-phase_plasma_install() {
-    local plasma_packages=(
-        "plasma-meta"          # Main Plasma meta-package
-        "sddm"                 # Display manager (SDDM for Wayland/X11)
-        "konsole"             # Terminal emulator
-        "dolphin"             # File manager
-        "ark"                 # Archive manager
-        "kate"                # Text editor
-        "kcalc"               # Calculator
-        "print-manager"       # Print management (KDE)
-        "sddm-kcm"           # SDDM configuration module
+# Prints the block device holding the LUKS header (not the opened mapper).
+find_luks_dev() {
+    local uuid="" dev=""
+    uuid=$(cat "$CMDLINE_FILE" /proc/cmdline 2>/dev/null \
+        | sed -n 's/.*rd\.luks\.name=\([^= ]*\)=.*/\1/p' | head -1)
+    [ -n "$uuid" ] && dev=$(blkid -U "$uuid" 2>/dev/null)
+    if [ -z "$dev" ]; then
+        dev=$(lsblk -rpno NAME,FSTYPE 2>/dev/null | awk '$2=="crypto_LUKS"{print $1; exit}')
+    fi
+    echo "$dev"
+}
+
+phase_luks_tpm() {
+    local dev
+    dev=$(find_luks_dev)
+    if [ -z "$dev" ]; then
+        msg "LUKS" "No LUKS-encrypted device detected. Nothing to do."
+        return 0
+    fi
+    if [ ! -e /dev/tpmrm0 ]; then
+        msg "TPM" "LUKS device found ($dev) but no TPM 2.0 device (/dev/tpmrm0) is available.\n\nCheck that the TPM/fTPM is enabled in the firmware."
+        return 0
+    fi
+
+    local sb note=""
+    sb=$(efi_flag SecureBoot)
+    [ "$sb" != "1" ] && note="WARNING: Secure Boot is not enabled yet. PCR 7 changes when it is switched on, which would invalidate the TPM binding. Finish Phase 1 first.\n\n"
+
+    yesno "TPM2 Auto-Unlock" "${note}LUKS device: $dev\n\nThis will bind a new key slot to the TPM so the disk unlocks automatically at boot.\nYour passphrase stays as a fallback.\n\nProceed?" || return 0
+
+    pac tpm2-tss tpm2-tools || return 1
+
+    local pcrs
+    pcrs=$(menu "TPM PCRs" "Which measurements should the TPM key be bound to?" "7" \
+        "7"   "Secure Boot state (recommended; survives kernel and firmware updates)" \
+        "0+7" "Firmware code + Secure Boot state (stricter; re-enrol after firmware updates)") || return 0
+
+    local wipe=()
+    if systemd-cryptenroll "$dev" 2>/dev/null | grep -qi tpm2; then
+        yesno "Existing TPM Slot" "A TPM2 key slot already exists on $dev.\n\nReplace it with a new one?" || return 0
+        wipe=(--wipe-slot=tpm2)
+    fi
+
+    local pass
+    pass=$(password "LUKS Passphrase" "Enter an existing LUKS passphrase to authorise the enrolment:") || return 0
+    [ -n "$pass" ] || { msg "Skipped" "No passphrase entered."; return 0; }
+
+    (
+        export PASSWORD="$pass"
+        run_logged "Enrolling TPM2" systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs="$pcrs" "${wipe[@]}" "$dev"
     )
+    local rc=$?
+    pass=""
+    [ "$rc" -eq 0 ] || { fail "TPM enrolment failed. See $LOG_FILE."; return 1; }
 
-    local extra_picks=()
-    local package_menu=(
-        "0" "plasma-meta — Main Plasma Desktop meta-package"
-        "1" "sddm — Display Manager (login screen)"
-        "2" "konsole — Terminal Emulator"
-        "3" "dolphin — File Manager"
-        "4" "ark — Archive Manager"
-        "5" "kate — Advanced Text Editor"
-        "6" "kcalc — Scientific Calculator"
-        "7" "print-manager — KDE Print Management"
-        "8" "sddm-kcm — SDDM Configuration Module"
-    )
-
-    info_box "Plasma Desktop Install" \
-        "Select which Plasma desktop packages to install:\n\n(Use spacebar to select, Tab to OK)"
-
-    local selected_indices
-    selected_indices=$($DIALOG --title "Plasma Packages" --checklist \
-        "Choose packages to install:" \
-        18 70 ${#package_menu[@]} "${package_menu[@]}" 2>"$TMP_DIR/plasma_sel") || return $?
-
-    # Map indices back to package names
-    local IFS=$'\n'
-    for idx in $selected_indices; do
-        extra_picks+=("${package_menu[$((idx * 2 + 1))]}")
-    done
-
-    if [ ${#extra_picks[@]} -eq 0 ]; then
-        # Default: install all
-        extra_picks=("${plasma_packages[@]}")
-        info_box "Plasma Packages" \
-            "No packages selected — installing all recommended Plasma packages:\n\n${plasma_packages[*]}"
-    else
-        info_box "Selected Packages" \
-            "Packages to install:\n\n${extra_picks[*]}"
+    # The initramfs must be told to try the TPM.
+    local uuid
+    uuid=$(blkid -s UUID -o value "$dev")
+    if [ ! -f "$CMDLINE_FILE" ]; then
+        fail "$CMDLINE_FILE not found; cannot add rd.luks.options. Add 'rd.luks.options=$uuid=tpm2-device=auto' to your kernel command line manually."
+        return 1
+    fi
+    if ! grep -q 'rd\.luks\.options=' "$CMDLINE_FILE"; then
+        sed -i "s|\$| rd.luks.options=${uuid}=tpm2-device=auto|" "$CMDLINE_FILE"
     fi
 
-    info_box "Installing Plasma..." "This may take several minutes.\nPlease wait..."
+    run_logged "Rebuilding Unified Kernel Images" mkinitcpio -P \
+        || { fail "mkinitcpio failed. See $LOG_FILE."; return 1; }
+    sb_sign_all   # rebuilt UKIs are unsigned until re-signed (no-op without sbctl keys)
 
-    gauge_progress "Installing Plasma desktop environment..." \
-        "run_sudo pacman -S --noconfirm ${extra_picks[*]}"
-
-    # Enable SDDM
-    run_sudo systemctl enable sddm.service 2>&1 | tee "$TMP_DIR/sddm-enable.log"
-    info_box "Display Manager" \
-        "SDDM has been enabled.\n\nReboot to log in via the graphical desktop."
+    msg "TPM2 Enrolled" "TPM2 auto-unlock configured.\n\n  Device: $dev\n  PCRs:   $pcrs\n\nThe next boot should unlock without a passphrase. If it doesn't, the passphrase prompt still works.\n\nIf you later change Secure Boot keys or firmware, re-run this phase."
 }
 
 # ============================================================================
-# PHASE 4: Install paru or yay (AUR helper)
+# PHASE 3: KDE Plasma
+# ============================================================================
+
+phase_plasma() {
+    local sel
+    sel=$(checklist "Plasma Packages" "Choose packages to install (Space to toggle):" \
+        "plasma-meta"   "Plasma desktop (full meta-package)"   on \
+        "sddm"          "SDDM display manager (login screen)"  on \
+        "sddm-kcm"      "SDDM settings module"                 on \
+        "konsole"       "Terminal emulator"                    on \
+        "dolphin"       "File manager"                         on \
+        "ark"           "Archive manager"                      on \
+        "kate"          "Text editor"                          on \
+        "kcalc"         "Calculator"                           on \
+        "print-manager" "KDE print management"                off \
+        "firefox"       "Web browser"                          off) || return 0
+
+    local pkgs=() p
+    while IFS= read -r p; do [ -n "$p" ] && pkgs+=("$p"); done <<< "$sel"
+    [ ${#pkgs[@]} -gt 0 ] || { msg "Skipped" "No packages selected."; return 0; }
+
+    pac "${pkgs[@]}" || return 1
+
+    if pacman -Q sddm &>/dev/null; then
+        run_logged "Enabling SDDM" systemctl enable --force sddm.service \
+            || { fail "Could not enable sddm.service."; return 1; }
+        msg "Plasma" "Plasma installed and SDDM enabled.\n\nReboot to reach the graphical login."
+    else
+        msg "Plasma" "Packages installed. No display manager was installed, so none was enabled."
+    fi
+}
+
+# ============================================================================
+# PHASE 4: AUR helper
 # ============================================================================
 
 phase_aur_helper() {
     local choice
-    choice=$($DIALOG --title "AUR Helper" --menu \
-        "Select an AUR helper to install:\n\n(Choose none to skip)" \
-        10 50 3 \
-        "paru"   "Paru — Fast parallel AUR helper (recommended)" \
-        "yay"    "YAY — Yet Another Yaourt (well-known AUR helper)" \
-        "none"   "Skip — no AUR helper" 2>"$TMP_DIR/aur_choice") || return $?
+    choice=$(menu "AUR Helper" "Select an AUR helper to build and install\n(pre-built '-bin' packages are used to avoid long compile times):" "paru" \
+        "paru" "paru — feature-rich AUR helper" \
+        "yay"  "yay — popular Go-based AUR helper" \
+        "none" "Skip") || return 0
+    [ "$choice" = "none" ] && { msg "Skipped" "No AUR helper installed."; return 0; }
 
-    choice=$(cat "$TMP_DIR/aur_choice" | xargs)
-
-    case "$choice" in
-        paru)
-            info_box "Installing paru" "Cloning paru from GitHub and building...\nPlease wait."
-            if run_sudo pacman -S --noconfirm paru 2>/dev/null; then
-                info_box "Success" "paru installed via pacman (extra repository)."
-            elif command -v git &>/dev/null; then
-                local tmp_dir="$TMP_DIR/aur-build"
-                mkdir -p "$tmp_dir"
-                if run_sudo git clone https://aur.archlinux.org/paru.git "$tmp_dir" 2>&1 | tee "$TMP_DIR/paru-clone.log"; then
-                    info_box "Building paru" "Running makepkg inside the paru source directory...\nThis may take a few minutes."
-                    (cd "$tmp_dir" && run_sudo makepkg -si --noconfirm) 2>&1 | tee "$TMP_DIR/paru-build.log"
-                fi
-            else
-                info_box "Error" "git is not installed. Install git first, then re-run this phase.\n\nOr install paru manually from the AUR."
-            fi
-            ;;
-        yay)
-            info_box "Installing yay" "Cloning yay from GitHub and building...\nPlease wait."
-            if run_sudo pacman -S --noconfirm yay 2>/dev/null; then
-                info_box "Success" "yay installed via pacman (extra repository)."
-            elif command -v git &>/dev/null; then
-                local tmp_dir="$TMP_DIR/aur-build"
-                mkdir -p "$tmp_dir"
-                if run_sudo git clone https://aur.archlinux.org/yay.git "$tmp_dir" 2>&1 | tee "$TMP_DIR/yay-clone.log"; then
-                    info_box "Building yay" "Running makepkg inside the yay source directory...\nThis may take a few minutes."
-                    (cd "$tmp_dir" && run_sudo makepkg -si --noconfirm) 2>&1 | tee "$TMP_DIR/yay-build.log"
-                fi
-            else
-                info_box "Error" "git is not installed. Install git first, then re-run this phase.\n\nOr install yay manually from the AUR."
-            fi
-            ;;
-        *)
-            info_box "Skipped" "No AUR helper will be installed."
-            ;;
-    esac
-}
-
-# ============================================================================
-# PHASE 5: Install zsh with Oh My Zsh plugins
-# ============================================================================
-
-phase_zsh_install() {
-    confirm_box "Would you like to install zsh and Oh My Zsh?" && \
-        answer=0 || answer=1
-
-    if [ "$answer" -ne 0 ]; then
-        info_box "Skipped" "zsh installation skipped."
+    if command -v "$choice" &>/dev/null; then
+        msg "AUR Helper" "$choice is already installed."
         return 0
     fi
 
-    # First, ensure zsh is installed
-    info_box "Installing zsh" "Downloading and installing zsh...\nPlease wait."
-    run_sudo pacman -S --noconfirm zsh 2>&1 | tee "$TMP_DIR/zsh-install.log"
+    pick_user || return 1
+    pac git base-devel || return 1
 
-    # Install Oh My Zsh
-    local current_user
-    current_user=$(whoami)
-    local user_home
-    user_home=$(eval echo ~"$current_user")
+    # makepkg refuses to run as root: build as the normal user.
+    local build_dir
+    build_dir=$(as_user mktemp -d /tmp/aur-build.XXXXXX) || { fail "Could not create a build directory."; return 1; }
 
-    info_box "Installing Oh My Zsh" "Cloning Oh My Zsh into $user_home/.oh-my-zsh...\nPlease wait."
-    if run_sudo git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git "$user_home/.oh-my-zsh" 2>&1 | tee "$TMP_DIR/omz-clone.log"; then
-        # Set zsh as default shell for the user
-        if grep -q "zsh$" /etc/shells 2>/dev/null; then
-            chsh -s "$(which zsh)" "$current_user" 2>&1 | tee "$TMP_DIR/chsh.log" || true
-            info_box "Default Shell" "zsh set as the default shell for '$current_user'."
-        fi
+    grant_nopasswd || { fail "Could not set up temporary sudo access."; return 1; }
+    local rc=0
+    run_logged "Building $choice-bin" as_user bash -c '
+        set -e
+        git clone "https://aur.archlinux.org/$1-bin.git" "$2/$1-bin"
+        cd "$2/$1-bin"
+        makepkg -si --noconfirm' _ "$choice" "$build_dir" || rc=$?
+    revoke_nopasswd
+    rm -rf "$build_dir"
 
-        # Copy config template if .zshrc doesn't exist
-        if [ ! -f "$user_home/.zshrc" ]; then
-            run_sudo cp "$user_home/.oh-my-zsh/templates/zshrc.zsh-template" "$user_home/.zshrc" 2>/dev/null || true
-            run_sudo chown "$current_user:$current_user" "$user_home/.zshrc" 2>/dev/null || true
-        fi
+    if [ "$rc" -ne 0 ] || ! command -v "$choice" &>/dev/null; then
+        fail "Building $choice failed. See $LOG_FILE."
+        return 1
+    fi
+    msg "AUR Helper" "$choice installed (for user '$TARGET_USER').\n\nUse it as the normal user, never as root."
+}
+
+# ============================================================================
+# PHASE 5: zsh + Oh My Zsh
+# ============================================================================
+
+phase_zsh() {
+    pick_user || return 1
+
+    local sel
+    sel=$(checklist "Oh My Zsh Plugins" "Plugins/themes to set up for '$TARGET_USER' (Space to toggle):" \
+        "zsh-autosuggestions"       "Suggest commands as you type"                    on \
+        "zsh-syntax-highlighting"   "Colour commands while typing"                    on \
+        "z"                         "Jump to frequently used directories"             on \
+        "history-substring-search"  "Search history with Up/Down"                     off \
+        "fzf"                       "Fuzzy finder keybindings (installs fzf)"         off \
+        "powerlevel10k"             "Fast prompt theme (installs a Nerd Font)"        off) || return 0
+
+    local selected=() p
+    while IFS= read -r p; do [ -n "$p" ] && selected+=("$p"); done <<< "$sel"
+    has() { printf '%s\n' "${selected[@]:-}" | grep -qxF -- "$1"; }
+
+    local pkgs=(zsh git)
+    has fzf && pkgs+=(fzf)
+    has powerlevel10k && pkgs+=(ttf-meslo-nerd)
+    pac "${pkgs[@]}" || return 1
+
+    local omz="$TARGET_HOME/.oh-my-zsh"
+    local custom="$omz/custom"
+    local zshrc="$TARGET_HOME/.zshrc"
+
+    if [ ! -d "$omz" ]; then
+        run_logged "Installing Oh My Zsh" as_user git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git "$omz" \
+            || { fail "Cloning Oh My Zsh failed. See $LOG_FILE."; return 1; }
+    fi
+    if [ ! -f "$zshrc" ]; then
+        as_user cp "$omz/templates/zshrc.zsh-template" "$zshrc" \
+            || { fail "Could not create $zshrc."; return 1; }
     fi
 
-    # Oh My Zsh plugin selection
-    local plugin_menu=(
-        "0" "zsh-autosuggestions — Show command suggestions as you type"
-        "1" "zsh-syntax-highlighting — Syntax highlighting for zsh"
-        "2" "z — Fast directory jumping (cd -a, -b shortcuts)"
-        "3" "history-substring-search — Search history with arrow keys"
-        "4" "comman-history — Extended command history (fzf-based)"
-        "5" "powerlevel10k — Modern, fast theme for zsh"
-    )
+    local clone_cmds=()
+    has zsh-autosuggestions && [ ! -d "$custom/plugins/zsh-autosuggestions" ] && \
+        clone_cmds+=("https://github.com/zsh-users/zsh-autosuggestions.git|$custom/plugins/zsh-autosuggestions")
+    has zsh-syntax-highlighting && [ ! -d "$custom/plugins/zsh-syntax-highlighting" ] && \
+        clone_cmds+=("https://github.com/zsh-users/zsh-syntax-highlighting.git|$custom/plugins/zsh-syntax-highlighting")
+    has powerlevel10k && [ ! -d "$custom/themes/powerlevel10k" ] && \
+        clone_cmds+=("https://github.com/romkatv/powerlevel10k.git|$custom/themes/powerlevel10k")
 
-    info_box "Oh My Zsh Plugins" \
-        "Select Oh My Zsh plugins to install:\n\n(Use spacebar to toggle selection, Tab to OK)\n\nLeave all unchecked to use the default."
-
-    $DIALOG --title "ZSH Plugins" --checklist \
-        "Choose plugins (space to select):" \
-        18 70 ${#plugin_menu[@]} "${plugin_menu[@]}" 2>"$TMP_DIR/zsh_plugins" || return $?
-
-    local selected=()
-    local IFS=$'\n'
-    for idx in $(cat "$TMP_DIR/zsh_plugins" 2>/dev/null); do
-        [ -z "$idx" ] && continue
-        selected+=("${plugin_menu[$((idx * 2 + 1))]}")
+    local entry
+    for entry in "${clone_cmds[@]:-}"; do
+        [ -n "$entry" ] || continue
+        run_logged "Cloning ${entry%%|*}" as_user git clone --depth=1 "${entry%%|*}" "${entry##*|}" \
+            || { fail "Clone failed: ${entry%%|*}"; return 1; }
     done
 
-    if [ ${#selected[@]} -gt 0 ]; then
-        info_box "Selected Plugins" \
-            "Plugins to install:\n\n${selected[*]}"
-    fi
-
-    # Install plugins (Oh My Zsh handles most; some need separate git cloning)
-    local omz_plugins=()
-    for plugin in "${selected[@]}"; do
-        case "$plugin" in
-            *"autosuggestions"*)
-                if [ ! -d "$user_home/.oh-my-zsh/custom/plugins/zsh-autosuggestions" ]; then
-                    run_sudo git clone https://github.com/zsh-users/zsh-autosuggestions \
-                        "$user_home/.oh-my-zsh/custom/plugins/zsh-autosuggestions" 2>&1 | tee -a "$TMP_DIR/plugin-install.log" || true
-                fi
-                omz_plugins+=("zsh-autosuggestions")
-                ;;
-            *"syntax-highlighting"*)
-                if [ ! -d "$user_home/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting" ]; then
-                    run_sudo git clone https://github.com/zsh-users/zsh-syntax-highlighting.git \
-                        "$user_home/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting" 2>&1 | tee -a "$TMP_DIR/plugin-install.log" || true
-                fi
-                omz_plugins+=("zsh-syntax-highlighting")
-                ;;
-            *"powerlevel10k"*)
-                if [ ! -d "$user_home/.oh-my-zsh/custom/themes/powerlevel10k" ]; then
-                    run_sudo git clone --depth=1 https://github.com/romkatv/powerlevel10k.git \
-                        "$user_home/.oh-my-zsh/custom/themes/powerlevel10k" 2>&1 | tee -a "$TMP_DIR/plugin-install.log" || true
-                fi
-                ;;
-            *"z "*)
-                omz_plugins+=("z")  # Built-in to Oh My Zsh
-                ;;
-            *"history-substring"*)
-                if [ ! -d "$user_home/.oh-my-zsh/custom/plugins/zsh-history-substring-search" ]; then
-                    run_sudo git clone https://github.com/zsh-users/zsh-history-substring-search \
-                        "$user_home/.oh-my-zsh/custom/plugins/zsh-history-substring-search" 2>&1 | tee -a "$TMP_DIR/plugin-install.log" || true
-                fi
-                omz_plugins+=("zsh-history-substring-search")
-                ;;
-            *)
-                # Try adding as built-in Oh My Zsh plugin
-                omz_plugins+=("$plugin")
-                ;;
+    # Build the plugin list ('plugins=(...)' is what Oh My Zsh actually reads).
+    # zsh-syntax-highlighting must come last.
+    local plugins=(git)
+    for p in "${selected[@]:-}"; do
+        case "$p" in
+            powerlevel10k|zsh-syntax-highlighting|"") ;;
+            *) plugins+=("$p") ;;
         esac
     done
+    has zsh-syntax-highlighting && plugins+=(zsh-syntax-highlighting)
 
-    # Update .zshrc ZSH_PLUGINS array if plugins were selected
-    if [ ${#omz_plugins[@]} -gt 0 ]; then
-        local plugins_str
-        plugins_str=$(printf '"%s" ' "${omz_plugins[@]}")
-        # Check if ZSH_PLUGINS line exists, update or append it
-        if grep -q "^ZSH_PLUGINS=" "$user_home/.zshrc" 2>/dev/null; then
-            sed -i "s|^ZSH_PLUGINS=.*|ZSH_PLUGINS=($plugins_str)|" "$user_home/.zshrc"
-        else
-            echo "ZSH_PLUGINS=($plugins_str)" >> "$user_home/.zshrc"
-        fi
+    if grep -q '^plugins=' "$zshrc"; then
+        as_user sed -i "s|^plugins=.*|plugins=(${plugins[*]})|" "$zshrc"
+    else
+        echo "plugins=(${plugins[*]})" | as_user tee -a "$zshrc" >/dev/null
+    fi
+    if has powerlevel10k; then
+        as_user sed -i 's|^ZSH_THEME=.*|ZSH_THEME="powerlevel10k/powerlevel10k"|' "$zshrc"
     fi
 
-    info_box "zsh + Oh My Zsh" \
-        "Installation complete!\n\n  • zsh installed\n  • Oh My Zsh cloned to ~/.oh-my-zsh\n  • Default shell set to zsh${#selected[@]}+ plugin(s) installed"
+    local zsh_path
+    zsh_path=$(command -v zsh)
+    grep -qxF "$zsh_path" /etc/shells || echo "$zsh_path" >> /etc/shells
+    chsh -s "$zsh_path" "$TARGET_USER" >>"$LOG_FILE" 2>&1 \
+        || msg "Default Shell" "Could not change the default shell for $TARGET_USER. Run: chsh -s $zsh_path"
 
-    # Prompt for p10k config wizard
-    if [[ " ${selected[*]:-} " =~ "powerlevel10k" ]]; then
-        confirm_box "Powerlevel10k theme is installed.\n\nWould you like to run the configuration wizard now?" && \
-            answer=0 || answer=1
-        if [ "$answer" -eq 0 ]; then
-            info_box "Running p10k config" "Launching p10k configure wizard...\n\nThis will open an interactive theme customiser."
-            run_sudo -u "$current_user" zsh -c "p10k configure" 2>&1 | tee "$TMP_DIR/p10k.log" || true
-        fi
+    msg "zsh" "zsh and Oh My Zsh are set up for '$TARGET_USER'.\n\n  Plugins: ${plugins[*]}\n  Theme:   $(has powerlevel10k && echo powerlevel10k || echo default)\n\nThe new shell takes effect at the next login."
+
+    if has powerlevel10k && yesno "Powerlevel10k" "Run the Powerlevel10k configuration wizard now?\n\nIt needs a terminal using a Nerd Font (e.g. 'MesloLGS Nerd Font') to render correctly.\nIf you skip it, the wizard starts automatically the first time '$TARGET_USER' opens zsh."; then
+        clear
+        as_user zsh -ic 'p10k configure' || true
     fi
 }
 
 # ============================================================================
-# PHASE 6: Firewall (UFW / GUFW)
+# PHASE 6: Firewall
 # ============================================================================
 
 phase_firewall() {
-    local firewall_menu=(
-        "none"   "Skip — no firewall"
-        "ufw"    "UFW — Uncomplicated Firewall (CLI)"
-        "gufw"   "GUFW — GUI Firewall for KDE Plasma"
-    )
-
     local choice
-    choice=$($DIALOG --title "Firewall" --menu \
-        "Select a firewall to install:\n\n(Choose none to skip)" \
-        10 50 3 "${firewall_menu[@]}" 2>"$TMP_DIR/firewall_choice") || return $?
+    choice=$(menu "Firewall" "Select a firewall:" "ufw" \
+        "ufw"  "UFW — Uncomplicated Firewall (command line)" \
+        "gufw" "UFW + GUFW graphical front-end (GTK)" \
+        "none" "Skip") || return 0
+    [ "$choice" = "none" ] && { msg "Skipped" "No firewall installed."; return 0; }
 
-    choice=$(cat "$TMP_DIR/firewall_choice" | xargs)
+    local pkgs=(ufw)
+    [ "$choice" = "gufw" ] && pkgs+=(gufw)
+    pac "${pkgs[@]}" || return 1
 
-    case "$choice" in
-        ufw)
-            info_box "Installing UFW" "Installing UFW firewall...\nPlease wait."
-            run_sudo pacman -S --noconfirm ufw 2>&1 | tee "$TMP_DIR/ufw-install.log"
-            run_sudo systemctl enable ufw.service 2>&1 | tee "$TMP_DIR/ufw-enable.log" || true
-            run_sudo systemctl start ufw.service 2>&1 | tee -a "$TMP_DIR/ufw-enable.log" || true
-            info_box "UFW Installed" \n                "UFW has been installed and enabled.\n\nTo configure rules, run: sudo ufw allow ssh\nSee 'man ufw' for more."
+    run_logged "Configuring UFW" bash -c '
+        ufw default deny incoming &&
+        ufw default allow outgoing &&
+        ufw --force enable &&
+        systemctl enable --now ufw.service' \
+        || { fail "UFW configuration failed. See $LOG_FILE."; return 1; }
 
-            # Offer to set defaults
-            confirm_box "Set UFW defaults (deny incoming, allow outgoing)?" && \
-                answer=0 || answer=1
-            if [ "$answer" -eq 0 ]; then
-                run_sudo ufw default deny incoming 2>&1 | tee -a "$TMP_DIR/ufw-default.log" || true
-                run_sudo ufw default allow outgoing 2>&1 | tee -a "$TMP_DIR/ufw-default.log" || true
-                info_box "UFW Defaults" "Defaults set:\nDeny incoming\nAllow outgoing"
-            fi
-            ;;
-
-        gufw)
-            info_box "Installing GUFW" "Installing GUFW (KDE GUI firewall)...\nPlease wait."
-            run_sudo pacman -S --noconfirm gufw 2>&1 | tee "$TMP_DIR/gufw-install.log"
-            run_sudo systemctl enable ufw.service 2>&1 | tee "$TMP_DIR/gufw-enable.log" || true
-            info_box "GUFW Installed" \
-                "GUFW has been installed!\n\nOpen it from the application menu to manage firewall rules graphically."
-            ;;
-
-        *)
-            info_box "Skipped" "No firewall will be installed.\n\nConsider configuring a firewall later with:\n  sudo pacman -S ufw\nThen: sudo ufw enable"
-            ;;
-    esac
+    msg "Firewall" "UFW is active: incoming denied, outgoing allowed, enabled at boot.\n\nOpen ports as needed, e.g.:\n  ufw allow ssh\n  ufw status verbose"
 }
 
 # ============================================================================
-# PHASE 7: Print Services (CUPS)
+# PHASE 7: Printing (CUPS)
 # ============================================================================
 
 phase_printing() {
-    # Check for printer hardware auto-detection
-    local usb_printers=0
-    if lsusb 2>/dev/null | grep -qiE 'printer|Canon|Epson|HP|Brother'; then
-        usb_printers=1
+    local detected=""
+    if command -v lsusb &>/dev/null && lsusb 2>/dev/null | grep -qiE 'printer|canon|epson|brother|hewlett'; then
+        detected="A USB printer was detected.\n\n"
     fi
 
-    local cups_menu=(
-        "cups-core"     "CUPS Core — Base printing system"
-        "cups-pdf"      "CUPS PDF — Virtual PDF printer"
-        "nss-mdns"      "mDNS/DNS-SD — Network printer discovery (Bonjour)"
-        "system-config-printer" \
-                        "System Config Printer — GTK print configuration GUI"
-    )
+    local sel
+    sel=$(checklist "Printing" "${detected}Choose print packages (Space to toggle):" \
+        "cups"                  "CUPS print server"                              on \
+        "cups-pdf"              "Virtual PDF printer"                            off \
+        "nss-mdns"              "Network printer discovery (avahi + mDNS)"       on \
+        "system-config-printer" "Printer configuration GUI"                      off) || return 0
 
-    local detected_msg=""
-    if [ "$usb_printers" -eq 1 ]; then
-        detected_msg="Detected: USB printer(s) found via lsusb.\n\n"
+    local selected=() p
+    while IFS= read -r p; do [ -n "$p" ] && selected+=("$p"); done <<< "$sel"
+    [ ${#selected[@]} -gt 0 ] || { msg "Skipped" "No packages selected."; return 0; }
+
+    has() { printf '%s\n' "${selected[@]}" | grep -qxF -- "$1"; }
+    local pkgs=("${selected[@]}")
+    has cups || pkgs+=(cups)     # everything else needs the print server
+    has nss-mdns && pkgs+=(avahi)
+
+    pac "${pkgs[@]}" || return 1
+
+    run_logged "Enabling CUPS" systemctl enable --now cups.service \
+        || { fail "Could not enable cups.service."; return 1; }
+
+    if has nss-mdns; then
+        run_logged "Enabling Avahi" systemctl enable --now avahi-daemon.service \
+            || { fail "Could not enable avahi-daemon.service."; return 1; }
+        if ! grep -q 'mdns_minimal' /etc/nsswitch.conf; then
+            sed -i '/^hosts:/ s/resolve/mdns_minimal [NOTFOUND=return] resolve/' /etc/nsswitch.conf
+            grep -q 'mdns_minimal' /etc/nsswitch.conf \
+                || msg "nsswitch" "Could not add mdns_minimal to /etc/nsswitch.conf automatically.\nAdd 'mdns_minimal [NOTFOUND=return]' before 'resolve' on the hosts: line."
+        fi
     fi
 
-    info_box "Print Services" \
-        "${detected_msg}Select print-related packages to install:\n\n(Use spacebar to toggle selection, Tab to OK)"
-
-    $DIALOG --title "Printing Packages" --checklist \
-        "Choose print packages:" \
-        16 70 ${#cups_menu[@]} "${cups_menu[@]}" 2>"$TMP_DIR/cups_sel" || return $?
-
-    local selected=()
-    local IFS=$'\n'
-    for idx in $(cat "$TMP_DIR/cups_sel" 2>/dev/null); do
-        [ -z "$idx" ] && continue
-        selected+=("${cups_menu[$((idx * 2 + 1))]}")
-    done
-
-    if [ ${#selected[@]} -eq 0 ]; then
-        info_box "Skipped" "No print packages selected."
-        return 0
-    fi
-
-    # Map selections to package names
-    local pkg_list=()
-    for sel in "${selected[@]}"; do
-        case "$sel" in
-            "cups-core") pkg_list+=(cups) ;;
-            "cups-pdf") pkg_list+=(cups-pdf) ;;
-            "nss-mdns") pkg_list+=(nss-mdns) ;;
-            "system-config-printer") pkg_list+=(system-config-printer) ;;
-        esac
-    done
-
-    info_box "Installing Print Packages" \
-        "Installing:\n\n${pkg_list[*]}\n\nPlease wait..."
-
-    gauge_progress "Installing print packages..." \
-        "run_sudo pacman -S --noconfirm ${pkg_list[*]}"
-
-    # Enable CUPS and avahi-daemon (mDNS for network printer discovery)
-    run_sudo systemctl enable cups.service 2>&1 | tee "$TMP_DIR/cups-enable.log" || true
-    if [[ "${selected[*]:-}" =~ "nss-mdns" ]]; then
-        run_sudo systemctl enable avahi-daemon.service 2>&1 | tee -a "$TMP_DIR/cups-enable.log" || true
-    fi
-
-    info_box "Print Services Ready" \
-        "Print packages installed and CUPS enabled.\n\nTo add a printer:\n  • Run 'system-config-printer' for GUI setup\n  • Visit http://localhost:631/ for browser-based setup"
+    msg "Printing" "CUPS is installed and running.\n\nAdd a printer via:\n  - system-config-printer, or\n  - http://localhost:631/"
 }
 
 # ============================================================================
-# PHASE 8: paccache Timer + Shell Flavour (bashrc aliases)
+# PHASE 8: Shell tweaks & paccache.timer
 # ============================================================================
 
-phase_shell_setup() {
-    local shell_menu=(
-        "0" "Enable paccache.timer — Automatic pacman cache cleanup"
-        "1" "Add Arch Shell flavours — Color aliases to .bashrc"
-        "2" "Add Arch Shell flavours — Color aliases to .zshrc (if zsh installed)"
-    )
+append_flavours() {
+    # append_flavours FILE [OWNER] — idempotent
+    local f="$1" owner="${2:-}"
+    grep -qF "# === Arch Shell Flavours ===" "$f" 2>/dev/null && return 1
+    [ -e "$f" ] || touch "$f"
+    cat >> "$f" << 'FLAVOURS'
 
-    local selected=()
-    $DIALOG --title "Shell Configuration" --checklist \
-        "Select shell features to enable:\n\n(spacebar = select, Tab = OK)" \
-        12 70 ${#shell_menu[@]} "${shell_menu[@]}" 2>"$TMP_DIR/shell_sel" || return $?
-
-    local IFS=$'\n'
-    for idx in $(cat "$TMP_DIR/shell_sel" 2>/dev/null); do
-        [ -z "$idx" ] && continue
-        selected+=("$((10#$idx))")  # force base-10
-    done
-
-    # Check if an array contains a specific value
-    _array_contains() {
-        local arr_name="$1" val="$2"
-        eval "local arr=(\"\${${arr_name}[@]}\")"
-        for item in "${arr[@]}"; do
-            [ "$item" = "$val" ] && return 0
-        done
-        return 1
-    }
-
-    # Enable paccache.timer
-    if _array_contains selected "0"; then
-        info_box "Enabling paccache.timer" "Running: sudo systemctl enable --now paccache-helper.timer\nPlease wait."
-        run_sudo systemctl enable paccache.timer 2>&1 | tee "$TMP_DIR/paccache.log" || true
-        run_sudo systemctl start paccache.timer 2>&1 | tee -a "$TMP_DIR/paccache.log" || true
-        info_box "paccache.timer Enabled" \
-            "Automatic pacman cache cleanup is now active.\n\nThe timer removes cached package files older than the default retention period."
-    fi
-
-    # Add bash flavour aliases to .bashrc
-    if _array_contains selected "1"; then
-        local bashrc="/root/.bashrc"
-        local flavor_block="
 # === Arch Shell Flavours ===
+alias ls='ls --color=auto'
 alias diff='diff --color=auto'
 alias grep='grep --color=auto'
 alias ip='ip -color=auto'
-export LESS='-R --use-color -Dd+r\$Du+b\$'
-alias ls='ls --color=auto'
-# === End Arch Shell Flavours ==="
+export LESS='-R --use-color -Dd+r$Du+b$'
+# === End Arch Shell Flavours ===
+FLAVOURS
+    [ -n "$owner" ] && chown "$owner:" "$f"
+    return 0
+}
 
-        if grep -q "Arch Shell Flavours" "$bashrc" 2>/dev/null; then
-            info_box "Shell Flavours" "Arch Shell flavours already found in $bashrc. Skipping."
+phase_shell() {
+    local sel
+    sel=$(checklist "Shell Configuration" "Select features to enable (Space to toggle):" \
+        "paccache"   "Enable paccache.timer (weekly pacman cache cleanup)"       on \
+        "bashrc"     "Colour aliases in .bashrc (root and your user)"            on \
+        "zshrc"      "Colour aliases in .zshrc (if zsh is set up)"               on) || return 0
+
+    local selected=() p
+    while IFS= read -r p; do [ -n "$p" ] && selected+=("$p"); done <<< "$sel"
+    [ ${#selected[@]} -gt 0 ] || { msg "Skipped" "Nothing selected."; return 0; }
+    has() { printf '%s\n' "${selected[@]}" | grep -qxF -- "$1"; }
+
+    local done_list=""
+
+    if has paccache; then
+        pac pacman-contrib || return 1
+        run_logged "Enabling paccache.timer" systemctl enable --now paccache.timer \
+            || { fail "Could not enable paccache.timer."; return 1; }
+        done_list+="  paccache.timer enabled\n"
+    fi
+
+    if has bashrc || has zshrc; then
+        pick_user || return 1
+    fi
+
+    if has bashrc; then
+        append_flavours /root/.bashrc && done_list+="  /root/.bashrc updated\n"
+        append_flavours "$TARGET_HOME/.bashrc" "$TARGET_USER" && done_list+="  $TARGET_HOME/.bashrc updated\n"
+    fi
+
+    if has zshrc; then
+        if [ -f "$TARGET_HOME/.zshrc" ]; then
+            append_flavours "$TARGET_HOME/.zshrc" "$TARGET_USER" && done_list+="  $TARGET_HOME/.zshrc updated\n"
         else
-            echo "" >> "$bashrc"
-            echo "$flavor_block" >> "$bashrc"
-            info_box "Bash Flavours Added" \
-                "Arch Shell flavours added to /root/.bashrc:\n$flavor_block\n\nNew sessions will have these colour aliases enabled."
-        fi
-
-        # Also add to current user's .bashrc if different from root
-        local current_user
-        current_user=$(whoami)
-        if [ "$current_user" != "root" ]; then
-            local user_bashrc="$HOME/.bashrc"
-            if [ -f "$user_bashrc" ] && ! grep -q "Arch Shell Flavours" "$user_bashrc" 2>/dev/null; then
-                echo "" >> "$user_bashrc"
-                echo "$flavor_block" >> "$user_bashrc"
-                info_box "User Bash Flavours Added" "Also added to $user_bashrc"
-            fi
+            done_list+="  .zshrc skipped (run the zsh phase first)\n"
         fi
     fi
 
-    # Add zsh flavour aliases to .zshrc
-    if _array_contains selected "2" && command -v zsh &>/dev/null; then
-        local current_user
-        current_user=$(whoami)
-        local user_home
-        user_home=$(eval echo ~"$current_user")
-        local zshrc="$user_home/.zshrc"
-
-        if [ -f "$zshrc" ]; then
-            local zsh_flavor="
-# === Arch Shell Flavours (zsh) ===
-alias diff='diff --color=auto'
-alias grep='grep --color=auto'
-alias ls='ls --color=auto'
-export LESS='-R --use-color -Dd+r\$Du+b\$'
-# === End Arch Shell Flavours (zsh) ==="
-
-            if ! grep -q "Arch Shell Flavours" "$zshrc" 2>/dev/null; then
-                echo "" >> "$zshrc"
-                echo "$zsh_flavor" >> "$zshrc"
-                info_box "ZSH Flavours Added" "Arch Shell flavours added to $zshrc."
-            else
-                info_box "ZSH Flavours" "Already present in $zshrc. Skipping."
-            fi
-        fi
-    fi
-
-    if [ ${#selected[@]} -eq 0 ]; then
-        info_box "Skipped" "No shell configuration changes applied."
-    fi
+    msg "Shell Configuration" "${done_list:-  Nothing changed (already configured).\n}"
 }
 
 # ============================================================================
-# PHASE 9: Summary & Reboot Prompt
+# PHASE 9: Summary & reboot
 # ============================================================================
 
 phase_summary() {
-    local summary=""
+    local s=""
+    local sb setup
+    sb=$(efi_flag SecureBoot); setup=$(efi_flag SetupMode)
+    s+="Secure Boot enabled:  $(flag_text "$sb")\n"
+    s+="sbctl keys created:   $([ -f "$SBCTL_DIR/db/db.key" ] && echo Yes || echo No)\n"
 
-    # Build summary from user choices and auto-detection results
-    summary+="=== Post-Install Configuration Summary ===\n\n"
-
-    summary+="Secure Boot: $SECBOOT_STATUS"
-    if [ "$SBCTL_CONTROLLING" -eq 1 ]; then
-        summary+=" (sbctl managing keys)"
-    fi
-    summary+=$'\n'
-
-    summary+="LUKS Enabled: $([ "$LUKS_ENABLED" -eq 1 ] && echo 'Yes' || echo 'No')\n"
-
-    if command -v paru &>/dev/null; then
-        summary+="AUR Helper: paru\n"
-    elif command -v yay &>/dev/null; then
-        summary+="AUR Helper: yay\n"
-    fi
-
-    if command -v zsh &>/dev/null; then
-        summary+="zsh + Oh My Zsh: Yes\n"
-    fi
-
-    if command -v ufw &>/dev/null || command -v gufw &>/dev/null; then
-        local fw="UFW"
-        command -v gufw &>/dev/null && fw="GUFW"
-        summary+="Firewall: $fw\n"
-    fi
-
-    if systemctl list-unit-files 'cups.service' 2>/dev/null | grep -q 'enabled'; then
-        summary+="CUPS/Printing: Enabled\n"
-    fi
-
-    if systemctl list-unit-files 'paccache.timer' 2>/dev/null | grep -q 'enabled'; then
-        summary+="paccache.timer: Enabled\n"
-    fi
-
-    info_box "Configuration Summary" "$summary"
-
-    # Final reboot prompt
-    confirm_box \
-        "Post-Install Configuration Complete!\n\nSummary:\n$summary\n\nWould you like to reboot now?" && \
-        answer=0 || answer=1
-
-    if [ "$answer" -eq 0 ]; then
-        info_box "Rebooting" "System will reboot shortly...\n\nThank you for using the Arch Post-Install Configuration!"
-        sudo reboot
+    local dev
+    dev=$(find_luks_dev)
+    if [ -z "$dev" ]; then
+        s+="LUKS:                 not in use\n"
+    elif systemd-cryptenroll "$dev" 2>/dev/null | grep -qi tpm2; then
+        s+="LUKS:                 $dev, TPM2 unlock enrolled\n"
     else
-        info_box "Done" \
-            "You can re-run any phase later by executing this script again.\n\nManual execution of individual phases:\n  bash $0 --phase <phase-number>\n\nEnjoy your Arch Linux system!"
+        s+="LUKS:                 $dev, passphrase only\n"
     fi
+
+    s+="Plasma:               $(pacman -Q plasma-meta &>/dev/null && echo Installed || echo 'Not installed')"
+    systemctl is-enabled sddm.service &>/dev/null && s+=" (SDDM enabled)"
+    s+="\n"
+
+    local aur="none"
+    command -v paru &>/dev/null && aur=paru
+    command -v yay &>/dev/null && aur=yay
+    s+="AUR helper:           $aur\n"
+
+    local zsh_state="not set up"
+    if [ -d /home ] && ls -d /home/*/.oh-my-zsh &>/dev/null; then zsh_state="Oh My Zsh installed"; fi
+    s+="zsh:                  $zsh_state\n"
+
+    s+="Firewall (UFW):       $(systemctl is-enabled ufw.service 2>/dev/null || echo 'not installed')\n"
+    s+="CUPS:                 $(systemctl is-enabled cups.service 2>/dev/null || echo 'not installed')\n"
+    s+="paccache.timer:       $(systemctl is-enabled paccache.timer 2>/dev/null || echo 'not enabled')\n"
+
+    if yesno "Post-Install Summary" "$s\nPost-install is finished. Reboot now?\n(Choose No to return to the menu.)"; then
+        touch "$DONE_FILE"
+        sync
+        systemctl reboot
+        exit 0
+    fi
+    return 0
 }
 
 # ============================================================================
-# PHASE MENU & EXECUTION
+# Dispatch
 # ============================================================================
 
-PHASES=(
-    "1" "Secure Boot Check & Setup"
-    "2" "LUKS + TPM Enrollment"
-    "3" "Install Plasma Desktop"
-    "4" "AUR Helper (paru / yay)"
-    "5" "zsh + Oh My Zsh"
-    "6" "Firewall (UFW / GUFW)"
-    "7" "Print Services (CUPS)"
-    "8" "Shell Flavour & paccache.timer"
-    "9" "Summary & Reboot"
-)
-
-# ── Argument handling ────────────────────────────────────────────────────────
-
-# Allow direct phase execution via --phase <number> or run all phases interactively
-if [ $# -gt 0 ]; then
+run_phase() {
     case "$1" in
-        --phase|-p)
-            if [ -z "${2:-}" ]; then
-                echo "Usage: $0 --phase <phase-number>" >&2
-                exit 1
-            fi
-            phase_num="$2"
-            case "$phase_num" in
-                "1") phase_secureboot_check ;;
-                "2") phase_luks_tpm_check ;;
-                "3") phase_plasma_install ;;
-                "4") phase_aur_helper ;;
-                "5") phase_zsh_install ;;
-                "6") phase_firewall ;;
-                "7") phase_printing ;;
-                "8") phase_shell_setup ;;
-                "9") phase_summary ;;
-                *) echo "Unknown phase: $phase_num" >&2; exit 1 ;;
-            esac
-            exit 0
-            ;;
-        --help|-h)
-            echo "Usage: $0 [--phase <number> | --all]"
-            echo ""
-            echo "Options:"
-            echo "  --phase <n>  Run a single phase"
-            echo "  --all        Run all phases in sequence interactively (default)"
-            echo "  --help       Show this help message"
-            echo ""
-            echo "Phases:"
-            for i in "${!PHASES[@]}"; do
-                printf "  %s) %s\n" "${PHASES[$i]}" "${PHASES[$((i+1))]:-}"
-                ((i++)) || true
-            done
-            exit 0
-            ;;
-        *)
-            echo "Unknown option: $1" >&2
-            echo "Use --help for usage information." >&2
-            exit 1
-            ;;
+        1) phase_secureboot ;;
+        2) phase_luks_tpm ;;
+        3) phase_plasma ;;
+        4) phase_aur_helper ;;
+        5) phase_zsh ;;
+        6) phase_firewall ;;
+        7) phase_printing ;;
+        8) phase_shell ;;
+        9) phase_summary ;;
+        *) echo "Unknown phase: $1" >&2; return 1 ;;
     esac
-fi
+}
 
-# ── Interactive mode: show phase menu or run all ─────────────────────────────
-
-info_box "Welcome" \
-    "Arch Linux Post-Install Configuration Script\n\nThis script will configure your new Arch system interactively using a terminal GUI.\n\nYou can:\n  • Select individual phases from the menu below\n  • Run all phases in sequence\n\nWhat would you like to do?"
-
-# Ask user: menu mode or run-all
-choice_mode=$($DIALOG --title "Welcome" --menu \
-    "Choose a mode:" \
-    10 50 2 \
-    "menu"   "Select individual phases from a menu" \
-    "all"    "Run all phases in sequence" 2>"$TMP_DIR/mode_choice") || exit 0
-
-choice_mode=$(cat "$TMP_DIR/mode_choice" | xargs)
-
-if [ "$choice_mode" = "all" ]; then
-    info_box "Running All Phases" \
-        "All phases will run in sequence.\n\nYou can skip any phase by pressing ESC at the confirmation prompt.\n\nPress OK to begin."
-
-    for phase_num in "${!PHASES[@]}"; do
-        phase_label="${PHASES[$((phase_num + 1))]}"
-
-        info_box "Phase ${PHASES[$phase_num]}: $phase_label" \
-            "About to run:\n$phase_label\n\nPress OK to begin, or ESC to skip." || continue
-
-        case "${PHASES[$((phase_num + 1))]:-}" in
-            *"Secure Boot"*)    phase_secureboot_check ;;
-            *"LUKS"*)           phase_luks_tpm_check ;;
-            *"Plasma"*)         phase_plasma_install ;;
-            *"AUR"*)            phase_aur_helper ;;
-            *"zsh"*)            phase_zsh_install ;;
-            *"Firewall"*)       phase_firewall ;;
-            *"Print"*)          phase_printing ;;
-            *"Shell"*|"paccache"*) phase_shell_setup ;;
-            *"Summary"*)        phase_summary ;;
-            *)                 info_box "Unknown Phase" "No handler for: $phase_label";;
-        esac
-
-        # Ask to continue after each phase
-        if [ "$phase_num" -lt $((${#PHASES[@]} - 2)) ]; then
-            confirm_box "Phase '${PHASES[$((phase_num + 1))]:-}' complete.\n\nContinue to the next phase?" && \
-                answer=0 || answer=1
-            [ "$answer" -ne 0 ] && break
-        fi
+run_all() {
+    local i tag label
+    for ((i = 0; i < ${#PHASES[@]}; i += 2)); do
+        tag="${PHASES[i]}"; label="${PHASES[i+1]}"
+        yesno "Phase $tag" "Run phase $tag: $label?\n\nChoose No to skip it." || continue
+        run_phase "$tag"
     done
+}
 
-elif [ "$choice_mode" = "menu" ]; then
+main_menu() {
+    local default="1" choice
     while true; do
-        phase_menu PHASES || break
-        selected_phase=$(cat "$TMP_DIR/choice" | xargs)
-        [ -z "$selected_phase" ] && break
-
-        case "$selected_phase" in
-            "1") phase_secureboot_check ;;
-            "2") phase_luks_tpm_check ;;
-            "3") phase_plasma_install ;;
-            "4") phase_aur_helper ;;
-            "5") phase_zsh_install ;;
-            "6") phase_firewall ;;
-            "7") phase_printing ;;
-            "8") phase_shell_setup ;;
-            "9") phase_summary ; break ;;
+        choice=$(menu "Post-Install Configuration" "Select a phase to run, or run them all in order." "$default" \
+            "${PHASES[@]}" "A" "Run all phases in order" "Q" "Quit") || break
+        case "$choice" in
+            Q) break ;;
+            A) run_all ;;
+            *) run_phase "$choice"; [ "$choice" -lt 9 ] && default=$((choice + 1)) ;;
         esac
     done
-else
-    info_box "Invalid Mode" "Unrecognized mode. Exiting."
-fi
+    clear
+    echo "Post-install exited. Re-run anytime with: bash $0"
+}
+
+case "${1:-}" in
+    --phase|-p)
+        [ -n "${2:-}" ] || { usage >&2; exit 1; }
+        run_phase "$2"; clear ;;
+    --all|-a) run_all; clear ;;
+    "")       main_menu ;;
+    *)        echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+esac
+exit 0
