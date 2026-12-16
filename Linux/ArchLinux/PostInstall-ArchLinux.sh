@@ -216,6 +216,11 @@ sb_sign_all() {
         exit $rc' _ "${files[@]}"
 }
 
+# True if sbctl's own keys are enrolled in firmware (sbctl status: "Installed")
+sbctl_owns_pk() {
+    sbctl status 2>&1 | grep -i 'installed' | grep -q '✓'
+}
+
 phase_secureboot() {
     if [ ! -d /sys/firmware/efi ]; then
         msg "Secure Boot" "This system was not booted in UEFI mode. Secure Boot setup is not possible."
@@ -241,10 +246,12 @@ phase_secureboot() {
         if run_logged "Enrolling Secure Boot keys" sbctl enroll-keys -m; then
             log_file "keys enrolled"
             if [ "$sb" != "1" ]; then
-                if yesno "Keys Enrolled" "Keys are enrolled and everything is signed.\n\nSecure Boot is still switched off in the firmware. Reboot into the firmware setup now and enable Secure Boot.\n\nReboot to firmware setup?"; then
-                    reboot_and_exit systemctl reboot --firmware-setup
+                # Firmware (e.g. OVMF) turns Secure Boot on by itself after a PK is
+                # enrolled and the machine restarts, so a normal reboot is enough.
+                if yesno "Keys Enrolled" "Keys are enrolled and everything is signed.\n\nA normal reboot is needed to activate Secure Boot. Re-run this script afterwards to verify.\n\nReboot now?"; then
+                    reboot_and_exit systemctl reboot
                 fi
-                msg "Secure Boot" "Remember to enable Secure Boot in your firmware setup, then re-run this script to verify."
+                msg "Secure Boot" "Reboot when ready, then re-run this script to verify Secure Boot is active."
             fi
         else
             fail "sbctl enroll-keys failed. See $LOG_FILE.\n\nIf the firmware reports the keys are immutable or Microsoft keys are required, check 'sbctl status' and retry."
@@ -253,8 +260,10 @@ phase_secureboot() {
     elif [ "$sb" = "1" ]; then
         show_text "sbctl verify" "$(sbctl verify 2>&1)"
         msg "Secure Boot" "Secure Boot is enabled and boot binaries have been signed.\n\nThe sbctl pacman hook keeps future kernel and bootloader updates signed automatically."
+    elif sbctl_owns_pk; then
+        msg "Secure Boot" "Our keys are enrolled (sbctl is the Platform Key owner) but Secure Boot is not active yet.\n\nIf you have not rebooted since enrolling, reboot normally. If Secure Boot is still off afterwards, enable it in the firmware setup."
     else
-        if yesno "Firmware Not In Setup Mode" "The firmware is in User Mode with Secure Boot off, so keys cannot be enrolled from here.\n\nTo continue:\n  - If your sbctl keys are already enrolled: just enable Secure Boot in the firmware.\n  - Otherwise: in the firmware, clear/erase the Platform Key (or choose 'Reset to Setup Mode'), boot back in and re-run this phase.\n\nReboot to firmware setup now?"; then
+        if yesno "Firmware Not In Setup Mode" "The firmware is in User Mode, Secure Boot is off, and the sbctl keys are not the enrolled ones, so keys cannot be enrolled from here.\n\nIn the firmware, clear/erase the Platform Key (or choose 'Reset to Setup Mode'), boot back in and re-run this phase.\n\nReboot to firmware setup now?"; then
             reboot_and_exit systemctl reboot --firmware-setup
         fi
     fi
