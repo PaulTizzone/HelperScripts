@@ -92,7 +92,7 @@ _dialog() {
 msg()      { _dialog --title "$1" --msgbox "$2" "$DLG_H" "$DLG_W"; }
 yesno()    { _dialog --title "$1" --yesno "$2" "$DLG_H" "$DLG_W"; }
 input()    { _dialog --stdout --title "$1" --inputbox "$2" "$DLG_H" "$DLG_W" "${3:-}"; }
-password() { _dialog --stdout --title "$1" --passwordbox "$2" "$DLG_H" "$DLG_W"; }
+password() { _dialog --stdout --title "$1" --insecure --passwordbox "$2" "$DLG_H" "$DLG_W"; }
 # menu TITLE TEXT DEFAULT_TAG tag item tag item ...
 menu()     { _dialog --stdout --title "$1" --default-item "$3" --menu "$2" "$DLG_H" "$DLG_W" "$DLG_LIST_H" "${@:4}"; }
 # checklist TITLE TEXT tag item on|off ...   (prints one selected tag per line)
