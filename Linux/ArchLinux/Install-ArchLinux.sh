@@ -4,6 +4,16 @@
 
 set -euo pipefail
 
+# ── Ensure 'dialog' is available ────────────────────────────────────────────────
+# The Arch ISO does NOT ship with dialog, so we install it first.
+if ! command -v dialog &>/dev/null; then
+    echo "Installing 'dialog' package... (required for TUI)"
+    pacman -Sy --noconfirm dialog || {
+        echo "ERROR: Failed to install dialog. Please ensure the live ISO has network connectivity and archlinux repo mirrors configured." >&2
+        exit 1
+    }
+fi
+
 DIALOG=$(command -v dialog 2>/dev/null || echo "")
 TMP_DIR=$(mktemp -d /tmp/arch-installer.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
