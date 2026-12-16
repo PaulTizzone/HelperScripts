@@ -12,8 +12,8 @@
 set -uo pipefail
 
 # ── Configuration (tweak here) ───────────────────────────────────────────────
-DLG_H=20            # height of every dialog window
-DLG_W=60            # width of every dialog window
+DLG_H=35            # height of every dialog window
+DLG_W=120            # width of every dialog window
 DLG_LIST_H=10       # visible rows inside menus / checklists (must fit in DLG_H)
 BACKTITLE="Arch Linux Installer"
 
@@ -246,7 +246,6 @@ phase_partition() {
     quiet partprobe "/dev/$MAINDISK"
     quiet udevadm settle
 
-    show_text "Partitioning Complete" "$(lsblk -f "/dev/$MAINDISK")"
 }
 
 # ── Phase 5: Format & mount ──────────────────────────────────────────────────
@@ -318,10 +317,16 @@ phase_mirrors() {
     fi
     REFLECTOR_COUNTRY="$sel"
 
-    run_logged "Mirrors ($REFLECTOR_COUNTRY)" \
-        reflector --country "$REFLECTOR_COUNTRY" --age 24 --protocol https,http \
-                  --sort rate --save /etc/pacman.d/mirrorlist \
-        || { fail "reflector failed. See $LOG_FILE."; return 1; }
+    # Rate into a temp file first so a failure never clobbers the working mirrorlist
+    local out="$TMP_DIR/mirrorlist"
+    if run_logged "Mirrors ($REFLECTOR_COUNTRY)" \
+            reflector --country "$REFLECTOR_COUNTRY" --latest 20 --protocol https \
+                      --sort rate --download-timeout 15 --threads 4 --save "$out" \
+        && [ -s "$out" ]; then
+        cp "$out" /etc/pacman.d/mirrorlist
+    else
+        yesno "Mirrors" "Rating mirrors failed (see $LOG_FILE).\n\nKeep the live ISO's existing mirrorlist and continue?" || return 1
+    fi
 }
 
 # ── Phase 7: Pacstrap (+ ucode/mesa auto-detect, zram) ───────────────────────
@@ -334,13 +339,15 @@ phase_pacstrap() {
                 bluez bluez-utils dialog zram-generator)
     local notes=""
 
-    if lscpu | grep -qi "GenuineIntel"; then
-        pkgs+=(intel-ucode); notes+="  intel-ucode (Intel CPU)\n"
-    elif lscpu | grep -qi "AuthenticAMD"; then
-        pkgs+=(amd-ucode);   notes+="  amd-ucode (AMD CPU)\n"
-    fi
-    if lspci 2>/dev/null | grep -Ei 'vga|3d|display' | grep -Eqi 'amd|ati|radeon'; then
-        pkgs+=(mesa);        notes+="  mesa (AMD GPU)\n"
+    local cpu_vendor
+    cpu_vendor=$(awk -F': *' '/^vendor_id/ {print $2; exit}' /proc/cpuinfo)
+    case "$cpu_vendor" in
+        GenuineIntel) pkgs+=(intel-ucode); notes+="  intel-ucode (Intel CPU)\n" ;;
+        AuthenticAMD) pkgs+=(amd-ucode);   notes+="  amd-ucode (AMD CPU)\n" ;;
+    esac
+    # AMD GPU: display-class PCI device (03xx) with AMD/ATI vendor ID 1002
+    if lspci -nn 2>/dev/null | grep -E '\[03[0-9a-f]{2}\]' | grep -q '\[1002:'; then
+        pkgs+=(mesa);                      notes+="  mesa (AMD GPU)\n"
     fi
 
     yesno "Pacstrap" "Install the base system into /mnt.\n\nAuto-detected extras:\n${notes:-  (none)\n}\nThis can take several minutes. Continue?" || return 1
