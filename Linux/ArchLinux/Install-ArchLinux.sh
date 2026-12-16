@@ -71,6 +71,16 @@ phase_menu() {
         16 70 $((${#phases[@]} / 2 + 1)) "${phases[@]}" 2>"$TMP_DIR/choice"
 }
 
+radio_select() {
+    local title="$1" prompt="$2" height="${3:-14}" width="${4:-60}" item_height="${5:-1}"
+    shift 5
+    local selected
+    dialog --title "$title" --radiolist "$prompt" \
+        "$height" "$width" "$item_height" "$@" 2>"$TMP_DIR/radio_sel" || return 1
+    selected=$(<"$TMP_DIR/radio_sel")
+    echo "$selected"
+}
+
 exit_on_error() {
     log "ERROR: $1" >&2
     exit 1
@@ -115,28 +125,31 @@ phase_prereqs() {
 # ── Phase 3: Disk selection ──────────────────────────────────────────────────
 
 phase_disk_select() {
-    local disk_list=()
+    local disk_menu=()
     log_file "Phase 3: Disk selection started"
 
-    # Collect whole disks (type=disk) as clean menu entries: <value> <display>
+    # Collect whole disks (type=disk) as radiolist entries: <tag> <display> <on|off>
     while IFS=' ' read -r name size type model; do
         [ "$type" = "disk" ] || continue
         local display="$name"
         [ -n "$size" ] && display+=" ($(echo "$size" | sed 's/[[:space:]]//g'))"
-        disk_list+=("$name" "$display")
+        disk_menu+=("$name" "$display" "off")
     done < <(lsblk --noheadings --output NAME,SIZE,TYPE,RM,MODEL | awk '$3=="disk"' | head -20)
 
-    if [ ${#disk_list[@]} -eq 0 ]; then
+    if [ ${#disk_menu[@]} -eq 0 ]; then
         exit_on_error "No bootable disk detected. Aborting."
     fi
 
-    # Let user pick by device name (not index). Menu value = raw NAME like sda, nvme0n1.
-    $DIALOG --title "Select Main Disk" \
-        --menu "Choose the disk to install Arch Linux on:\n\n(All data on the selected disk will be destroyed!)" \
-        12 45 $((${#disk_list[@]} / 2 + 1)) "${disk_list[@]}" 2>"$TMP_DIR/disk_sel" || return 1
+    # Let user pick by device name (not index). radiolist value = raw NAME like sda, nvme0n1.
+    local sel
+    if ! sel=$(radio_select \
+            "Select Main Disk" \
+            "Choose the disk to install Arch Linux on:\n\n(All data on the selected disk will be destroyed!)" \
+            $((${#disk_menu[@]} / 3 + 6)) 55 1 "${disk_menu[@]}"); then
+        return 1
+    fi
 
-    MAINDISK=$(<"$TMP_DIR/disk_sel")
-    MAINDISK=$(echo "$MAINDISK" | xargs)  # trim whitespace
+    MAINDISK=$(echo "$sel" | xargs)  # trim whitespace
 
     # Determine partition prefix: 'p' for NVMe/MMC (nvme0n1p2, mmcblk0p2), '' for SCSI/SATA (sda2)
     if [[ "$MAINDISK" == nvme* || "$MAINDISK" == mmcblk* ]]; then
