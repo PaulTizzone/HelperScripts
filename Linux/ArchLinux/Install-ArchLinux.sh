@@ -675,8 +675,8 @@ PHASE_FUNCS=(
     phase_boot_config phase_chroot phase_loader_conf phase_fetch_postinstall phase_review_reboot
 )
 N_PHASES=${#PHASE_FUNCS[@]}
-DONE=()
-for ((i = 0; i < N_PHASES; i++)); do DONE[i]=0; done
+PHASE_DONE=()
+for ((i = 0; i < N_PHASES; i++)); do PHASE_DONE[i]=0; done
 
 # State defaults
 MAINDISK=""
@@ -694,13 +694,13 @@ SECRET=""
 # Mark every phase after $1 as not done (their results are stale/destroyed)
 invalidate_after() {
     local j
-    for ((j = $1 + 1; j < N_PHASES; j++)); do DONE[j]=0; done
+    for ((j = $1 + 1; j < N_PHASES; j++)); do PHASE_DONE[j]=0; done
 }
 
 first_incomplete() {
     local j
     for ((j = 0; j < N_PHASES; j++)); do
-        [ "${DONE[j]}" -eq 1 ] || { echo "$j"; return; }
+        [ "${PHASE_DONE[j]}" -eq 1 ] || { echo "$j"; return; }
     done
     echo $((N_PHASES - 1))
 }
@@ -712,11 +712,11 @@ run_from() {
     while [ "$i" -lt "$N_PHASES" ]; do
         log_file "== ${PHASE_NAMES[i]} =="
         "${PHASE_FUNCS[i]}" || return 1
-        DONE[i]=1
+        PHASE_DONE[i]=1
         # Changing disk/LUKS choice makes later disk work stale
         { [ "$i" -eq 1 ] || [ "$i" -eq 2 ]; } && invalidate_after "$i"
         i=$((i + 1))
-        [ "$i" -lt "$N_PHASES" ] && [ "${DONE[i]}" -eq 1 ] && return 0
+        [ "$i" -lt "$N_PHASES" ] && [ "${PHASE_DONE[i]}" -eq 1 ] && return 0
     done
     return 0
 }
@@ -727,7 +727,7 @@ phase_menu() {
         first=$(first_incomplete)
         items=()
         for ((i = 0; i < N_PHASES; i++)); do
-            if   [ "${DONE[i]}" -eq 1 ]; then mark="[x]"
+            if   [ "${PHASE_DONE[i]}" -eq 1 ]; then mark="[x]"
             elif [ "$i" -eq "$first" ];  then mark="[>]"
             else                              mark="[ ]"
             fi
