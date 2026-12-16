@@ -52,7 +52,7 @@ _dialog() {
 msg()      { _dialog --title "$1" --msgbox "$2" "$DLG_H" "$DLG_W"; }
 yesno()    { _dialog --title "$1" --yesno "$2" "$DLG_H" "$DLG_W"; }
 input()    { _dialog --stdout --title "$1" --inputbox "$2" "$DLG_H" "$DLG_W" "${3:-}"; }
-password() { _dialog --stdout --title "$1" --passwordbox "$2" "$DLG_H" "$DLG_W"; }
+password() { _dialog --stdout --title "$1" --insecure --passwordbox "$2\n\n(each typed character shows as *)" "$DLG_H" "$DLG_W"; }
 # menu TITLE TEXT DEFAULT_TAG tag item tag item ...
 menu()     { _dialog --stdout --title "$1" --default-item "$3" --menu "$2" "$DLG_H" "$DLG_W" "$DLG_LIST_H" "${@:4}"; }
 # checklist TITLE TEXT tag item on|off ...   (prints one selected tag per line)
@@ -320,7 +320,7 @@ phase_mirrors() {
     # Rate into a temp file first so a failure never clobbers the working mirrorlist
     local out="$TMP_DIR/mirrorlist"
     if run_logged "Mirrors ($REFLECTOR_COUNTRY)" \
-            reflector --country "$REFLECTOR_COUNTRY" --latest 20 --protocol https \
+            reflector --verbose --country "$REFLECTOR_COUNTRY" --latest 20 --protocol https \
                       --sort rate --download-timeout 15 --threads 4 --save "$out" \
         && [ -s "$out" ]; then
         cp "$out" /etc/pacman.d/mirrorlist
@@ -371,7 +371,7 @@ phase_fstab() {
     require_target || return 1
     genfstab -U /mnt > /mnt/etc/fstab || { fail "genfstab failed."; return 1; }
     log_file "fstab generated"
-    _dialog --title "/etc/fstab" --textbox /mnt/etc/fstab "$DLG_H" "$DLG_W"
+    show_text "/etc/fstab" "$(fold -s -w $((DLG_W - 6)) /mnt/etc/fstab)"
 }
 
 # ── Phase 9: Locale, timezone, keymap ────────────────────────────────────────
