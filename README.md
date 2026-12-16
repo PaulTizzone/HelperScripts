@@ -8,19 +8,14 @@
 </p>
 
 > [!WARNING]
-> Some scripts in this collection (repository) are still under active development and are subject to change, some may even be in a broken or testing stage. These will be highlighted with best effort, however as I am mostly using this as my own personal dumping ground some might be missed. Sorry!
+> Scripts in the WIP folder are a work in progress and should not be executed directly.
 
 <a id="ai-disclaimer"></a>
 
 > [!IMPORTANT]
 > **AI Disclaimer.** The scripts in this collection (repository) were human-written (mostly by myself) and AI-refactored/optimised. Some AI tools — namely Qwen and Claude — were used for script enhancements and optimisations. All the original code and logic was human-written for sysadmin use and re-factored by AI for public and widespread ease-of-use.
 > 
-> All of the original scripts were typically written as automations or in files intended to be run line-by-line depending on situation. AI Tools have enhanced and refactored this code to include checks and further automations to them all entirely with runnable wizards / guidance.
-
-> [!NOTE]
-> Some automations in this collection (repository) were designed to with with NinjaOne RMM and some lines do not exist in PowerShell as they are used by NinjaOne RMM's PowerShell Automations, they are only valid there. These scripts will be housed in a separate "NinjaOne RMM" folder for clarity.
->
-> All other scripts that aren't RMM based should run without issue via terminal or SSH session and can be factored into RMM Tools / Other Automations.
+> All of the original scripts were typically human written as automations or in files intended to be run line-by-line depending on situation. AI Tools have enhanced and refactored this code to include checks and further automations to them all entirely with runnable wizards / guidance.
 
 ## Quick Installation
 
