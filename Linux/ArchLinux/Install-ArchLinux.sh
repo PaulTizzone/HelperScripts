@@ -33,6 +33,19 @@ info_box() {
     dialog --title "$title" --msgbox "$content" 14 70
 }
 
+script_timestamp_info() {
+    # Display this script's own modification timestamp for version validation
+    local mod_time mtime_raw
+    mtime_raw=$(stat -c '%Y' "$0" 2>/dev/null || stat -f '%m' "$0" 2>/dev/null)
+    if [ -n "$mtime_raw" ]; then
+        mod_time=$(date -d "@$mtime_raw" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null \
+                 || date -r "$mtime_raw" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null)
+    else
+        mod_time="unknown"
+    fi
+    info_box "Script Version Timestamp" "This is the last modification time for this installer script:\n\n  $mod_time\n\nEnsure you are running the latest version from the repository."
+}
+
 confirm_box() {
     # Returns 0 if yes, 1 if no
     dialog --yesno "$1" 8 60
@@ -128,6 +141,13 @@ phase_disk_select() {
     MAINDISK=$(<"$TMP_DIR/disk_sel")
     MAINDISK=$(echo "$MAINDISK" | xargs)  # trim whitespace
 
+    # Determine partition prefix: 'p' for NVMe/MMC (nvme0n1p2, mmcblk0p2), '' for SCSI/SATA (sda2)
+    if [[ "$MAINDISK" == nvme* || "$MAINDISK" == mmcblk* ]]; then
+        PART_PREFIX="p"
+    else
+        PART_PREFIX=""
+    fi
+
     if [ -z "$MAINDISK" ]; then
         exit_on_error "No disk selected. Aborting."
     fi
@@ -143,6 +163,8 @@ phase_luks_toggle() {
 
     if [ "$USE_LUKS" -eq 1 ]; then
         MOUNTDISK="/dev/mapper/linux"
+    else
+        MOUNTDISK="/dev/${MAINDISK}${PART_PREFIX}2"
     fi
 }
 
@@ -187,16 +209,16 @@ phase_execute_partitioning() {
 
 phase_format_mount() {
     # EFI partition
-    if ! mkfs.fat -F32 -n EFI "${MAINDISK}p1" &>/dev/null; then
+    if ! mkfs.fat -F32 -n EFI "${MAINDISK}${PART_PREFIX}1" &>/dev/null; then
         exit_on_error "Failed to format EFI partition. Aborting."
     fi
 
     # LUKS setup
     if [ "${USE_LUKS:-0}" -eq 1 ]; then
         echo "Setting up LUKS encryption..."
-        cryptsetup luksFormat --type luks2 "${MAINDISK}p2" <<< y || \
+        cryptsetup luksFormat --type luks2 "${MAINDISK}${PART_PREFIX}2" <<< y || \
             exit_on_error "LUKS format failed. Aborting."
-        cryptsetup open "${MAINDISK}p2" linux || \
+        cryptsetup open "${MAINDISK}${PART_PREFIX}2" linux || \
             exit_on_error "LUKS open failed. Aborting."
     fi
 
@@ -221,7 +243,7 @@ phase_format_mount() {
     mkdir -p /mnt/var/log /mnt/var/cache
     mount -o noatime,ssd,discard,compress=zstd,subvol=@log "$MOUNTDISK" /mnt/var/log
     mount -o noatime,ssd,discard,compress=zstd,subvol=@cache "$MOUNTDISK" /mnt/var/cache
-    mount "${MAINDISK}p1" /mnt/efi
+    mount "${MAINDISK}${PART_PREFIX}1" /mnt/efi
 
     info_box "Filesystem Layout" "Mounts complete:\n\n$(lsblk -f)"
 }
@@ -653,6 +675,9 @@ phase_review_reboot() {
 # ── Main Execution Flow ─────────────────────────────────────────────────────
 
 echo "=== Arch Linux Installer (dialog TUI) ==="
+
+# Display script modification timestamp for version validation
+script_timestamp_info
 
 # Initialise default values
 USE_LUKS=0
