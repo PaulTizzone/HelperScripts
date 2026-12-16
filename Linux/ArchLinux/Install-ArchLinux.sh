@@ -1,748 +1,755 @@
 #!/usr/bin/bash
 # Arch Linux Automated Installer with Terminal GUI (dialog)
 # Bootstrapped from a live Arch ISO via curl fetch → direct execution
+#
+# Layout:  ESP (1G, FAT32) mounted at /efi  +  btrfs (@, @home, @log, @cache),
+#          optionally inside LUKS2.  Boot: systemd-boot + Unified Kernel Image
+#          (built by mkinitcpio) because systemd-boot cannot read btrfs.
+#
+# NOTE: 'set -e' is intentionally NOT used. dialog returns non-zero when the user
+# presses Back/Esc, which is normal flow here. Failures are checked explicitly.
 
-set -euo pipefail
+set -uo pipefail
 
-# ── Ensure 'dialog' is available ────────────────────────────────────────────────
-# The Arch ISO does NOT ship with dialog, so we install it first.
+# ── Configuration (tweak here) ───────────────────────────────────────────────
+DLG_H=20            # height of every dialog window
+DLG_W=60            # width of every dialog window
+DLG_LIST_H=10       # visible rows inside menus / checklists (must fit in DLG_H)
+BACKTITLE="Arch Linux Installer"
+
+DEFAULT_HOSTNAME="archlinux"
+DEFAULT_COUNTRY="AU"
+DEFAULT_TIMEZONE="Australia/Sydney"
+KEYMAP="us"
+BTRFS_OPTS="noatime,compress=zstd"
+LUKS_NAME="linux"
+POSTINSTALL_URL="https://raw.githubusercontent.com/PaulTizzone/HelperScripts/main/Linux/ArchLinux/PostInstall-ArchLinux.sh"
+LOG_FILE="/tmp/arch-installer.log"   # copied to /mnt/root at the end
+
+# ── Bootstrap ────────────────────────────────────────────────────────────────
+if [ "$EUID" -ne 0 ]; then
+    echo "ERROR: run as root (from the Arch live ISO)." >&2
+    exit 1
+fi
+
 if ! command -v dialog &>/dev/null; then
     echo "Installing 'dialog' package... (required for TUI)"
     pacman -Sy --noconfirm dialog || {
-        echo "ERROR: Failed to install dialog. Please ensure the live ISO has network connectivity and archlinux repo mirrors configured." >&2
+        echo "ERROR: Failed to install dialog. Check network connectivity and mirrors." >&2
         exit 1
     }
 fi
 
-DIALOG=$(command -v dialog 2>/dev/null || echo "")
 TMP_DIR=$(mktemp -d /tmp/arch-installer.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# ── Helpers & Logging ────────────────────────────────────────────────────────
+# ── Dialog wrappers (all windows use DLG_H x DLG_W) ──────────────────────────
 
-# Installation log file — /mnt/root/arch-installer.log during live ISO,
-# /root/arch-installer.log inside chroot.
-LOG_FILE="/mnt/root/arch-installer.log"
-
-log_file() {
-    # Append a timestamped line to the install log on disk.
-    local msg="$1"
-    local ts
-    ts=$(date '+%Y-%m-%d %H:%M:%S')
-    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
-    echo "[$ts] $msg" >> "$LOG_FILE" 2>/dev/null || true
+_dialog() {
+    dialog --backtitle "$BACKTITLE" --cr-wrap --no-collapse --cancel-label "Back" "$@"
 }
 
-log() {
-    local msg="$1"
-    dialog --msgbox "$msg" 10 60
+msg()      { _dialog --title "$1" --msgbox "$2" "$DLG_H" "$DLG_W"; }
+yesno()    { _dialog --title "$1" --yesno "$2" "$DLG_H" "$DLG_W"; }
+input()    { _dialog --stdout --title "$1" --inputbox "$2" "$DLG_H" "$DLG_W" "${3:-}"; }
+password() { _dialog --stdout --title "$1" --passwordbox "$2" "$DLG_H" "$DLG_W"; }
+# menu TITLE TEXT DEFAULT_TAG tag item tag item ...
+menu()     { _dialog --stdout --title "$1" --default-item "$3" --menu "$2" "$DLG_H" "$DLG_W" "$DLG_LIST_H" "${@:4}"; }
+# checklist TITLE TEXT tag item on|off ...   (prints one selected tag per line)
+checklist() { _dialog --stdout --separate-output --title "$1" --checklist "$2" "$DLG_H" "$DLG_W" "$DLG_LIST_H" "${@:3}"; }
+
+# show_text TITLE CONTENT — scrollable viewer for long output
+show_text() {
+    printf '%s\n' "$2" > "$TMP_DIR/view.txt"
+    _dialog --title "$1" --textbox "$TMP_DIR/view.txt" "$DLG_H" "$DLG_W"
 }
 
-info_box() {
-    local title="$1" content="$2"
-    dialog --title "$title" --msgbox "$content" 14 70
+# run_logged TITLE cmd args... — run a command, stream output into a dialog
+# programbox and the log, and return the command's real exit status.
+run_logged() {
+    local title="$1"; shift
+    rm -f "$TMP_DIR/rc"
+    {
+        if "$@" 2>&1; then echo 0 > "$TMP_DIR/rc"; else echo $? > "$TMP_DIR/rc"; fi
+    } | tee -a "$LOG_FILE" | _dialog --title "$title" --programbox "$DLG_H" "$DLG_W"
+    local rc
+    rc=$(cat "$TMP_DIR/rc" 2>/dev/null || echo 1)
+    return "$rc"
 }
 
-confirm_box() {
-    # Returns 0 if yes, 1 if no
-    dialog --yesno "$1" 8 60
+# quiet cmd args... — run silently, logging output
+quiet() { "$@" >>"$LOG_FILE" 2>&1; }
+
+log_file() { echo "[$(date '+%F %T')] $*" >> "$LOG_FILE"; }
+
+# fail MSG — show an error and log it. Caller then does 'return 1' (goes back to menu).
+fail() {
+    log_file "ERROR: $1"
+    msg "Error" "$1"
+    return 1
 }
 
-input_box() {
-    local title="$1" prompt="$2" default="${3:-}"
-    local result
-    result=$(dialog --stdout --title "$title" --inputbox "$prompt" 8 55 "$default" 2>/dev/null) || return 1
-    echo "$result"
-}
+# ── Device helpers ───────────────────────────────────────────────────────────
 
-password_box() {
-    local title="$1" prompt="$2"
-    dialog --stdout --title "$title" --passwordbox "$prompt" 8 55 2>/dev/null || (echo ""; return 1)
-}
-
-gauge_progress() {
-    # Usage: gauge_progress "command to run" | --gauge "message" percent_height
-    dialog --gauge "$1" 6 50 < <(eval "$2")
-}
-
-phase_menu() {
-    local -n phases=$1   # nameref to array of label-value pairs
-    dialog --title "Installation Phase" --menu "Select phase to run:" \
-        16 70 $((${#phases[@]} / 2 + 1)) "${phases[@]}" 2>"$TMP_DIR/choice"
-}
-
-radio_select() {
-    local title="$1" prompt="$2" height="${3:-14}" width="${4:-60}" item_height="${5:-1}"
-    shift 5
-    local selected
-    dialog --title "$title" --radiolist "$prompt" \
-        "$height" "$width" "$item_height" "$@" 2>"$TMP_DIR/radio_sel" || return 1
-    selected=$(<"$TMP_DIR/radio_sel")
-    echo "$selected"
-}
-
-exit_on_error() {
-    log "ERROR: $1" >&2
-    exit 1
-}
-
-# ── Phase 1.5: Unattended mode (skip all dialogs when -u/--unattended) ──────
-
-phase_unattended_check() {
-    if [ "${UNATTENDED:-0}" = "1" ]; then
-        info_box "Unattended Mode" "Running in unattended mode — all interactive prompts are skipped."
+part_path() {  # part_path N
+    if [[ "$MAINDISK" == nvme* || "$MAINDISK" == mmcblk* ]]; then
+        echo "/dev/${MAINDISK}p$1"
+    else
+        echo "/dev/${MAINDISK}$1"
     fi
+}
+efi_part()  { part_path 1; }
+root_part() { part_path 2; }
+mount_dev() {
+    if [ "$USE_LUKS" -eq 1 ]; then echo "/dev/mapper/$LUKS_NAME"; else root_part; fi
+}
+
+cleanup_mounts() {
+    mountpoint -q /mnt && umount -R /mnt >>"$LOG_FILE" 2>&1
+    [ -e "/dev/mapper/$LUKS_NAME" ] && cryptsetup close "$LUKS_NAME" >>"$LOG_FILE" 2>&1
+    return 0
+}
+
+require_disk() {
+    [ -n "$MAINDISK" ] || { fail "No disk selected yet. Go back to 'Select Main Disk'."; return 1; }
+}
+
+require_target() {
+    mountpoint -q /mnt && [ -d /mnt/etc ] || {
+        fail "The target system isn't installed in /mnt yet. Complete the earlier phases first."
+        return 1
+    }
+}
+
+# Ask for a secret twice until both match. Result in $SECRET. Returns 1 on Back.
+ask_secret() {  # ask_secret TITLE LABEL
+    local a b
+    while true; do
+        a=$(password "$1" "Enter $2:") || return 1
+        b=$(password "$1" "Re-enter $2:") || return 1
+        if [ -z "$a" ]; then
+            msg "$1" "The value cannot be empty."
+        elif [ "$a" != "$b" ]; then
+            msg "$1" "Entries do not match. Try again."
+        else
+            SECRET="$a"
+            return 0
+        fi
+    done
 }
 
 # ── Phase 1: Prerequisites ───────────────────────────────────────────────────
 
 phase_prereqs() {
-    # UEFI check
+    log_file "Phase: prerequisites"
+    local report=""
+
     if [ ! -d /sys/firmware/efi ]; then
-        exit_on_error "Not running in UEFI mode. This script requires UEFI."
+        fail "Not booted in UEFI mode. This installer requires UEFI."; return 1
     fi
-    log_file "Phase 2: Prerequisites — UEFI confirmed"
-    local BOOT_MODE
-    BOOT_MODE=$(cat /sys/firmware/efi/fw_platform_size 2>/dev/null)
-    if [ "$BOOT_MODE" = "64" ]; then
-        info_box "UEFI Check" "UEFI boot mode confirmed (64-bit)."
-    else
-        info_box "UEFI Warning" "Unexpected UEFI boot mode size: $BOOT_MODE. Expecting 64."
-    fi
+    local bits
+    bits=$(cat /sys/firmware/efi/fw_platform_size 2>/dev/null || echo "?")
+    report+="UEFI: yes (${bits}-bit)\n"
+    [ "$bits" = "64" ] || report+="WARNING: expected 64-bit UEFI.\n"
 
-    # Internet check — show minimal output in the dialog
-    echo "Testing connectivity..."
-    if ! ping -c 3 -W 5 google.com &>/dev/null; then
-        exit_on_error "No internet connection. Please check your network setup."
+    if ! ping -c 2 -W 5 archlinux.org &>/dev/null; then
+        fail "No internet connection. Check your network setup and retry."; return 1
     fi
-    info_box "Network" "Internet connection verified."
+    report+="Network: OK\n"
 
-    # NTP sync
-    timedatectl set-ntp true
-    info_box "Time Sync" "System time synchronised (NTP enabled)."
+    timedatectl set-ntp true >>"$LOG_FILE" 2>&1
+    report+="Clock: NTP enabled\n"
+
+    msg "Prerequisites" "$report"
 }
 
-# ── Phase 3: Disk selection ──────────────────────────────────────────────────
+# ── Phase 2: Disk selection ──────────────────────────────────────────────────
 
 phase_disk_select() {
-    local disk_menu=()
-    log_file "Phase 3: Disk selection started"
-
-    # Collect whole disks (type=disk) as radiolist entries: <tag> <display> <on|off>
-    while IFS=' ' read -r name size type model; do
+    log_file "Phase: disk select"
+    local items=() name size type model
+    while read -r name size type model; do
         [ "$type" = "disk" ] || continue
-        local display="$name"
-        [ -n "$size" ] && display+=" ($(echo "$size" | sed 's/[[:space:]]//g'))"
-        disk_menu+=("$name" "$display" "off")
-    done < <(lsblk --noheadings --output NAME,SIZE,TYPE,RM,MODEL | awk '$3=="disk"' | head -20)
+        items+=("$name" "$size ${model:-}")
+    done < <(lsblk -dn -o NAME,SIZE,TYPE,MODEL)
 
-    if [ ${#disk_menu[@]} -eq 0 ]; then
-        exit_on_error "No bootable disk detected. Aborting."
+    if [ ${#items[@]} -eq 0 ]; then
+        fail "No disks detected."; return 1
     fi
 
-    # Let user pick by device name (not index). radiolist value = raw NAME like sda, nvme0n1.
     local sel
-    if ! sel=$(radio_select \
-            "Select Main Disk" \
-            "Choose the disk to install Arch Linux on:\n\n(All data on the selected disk will be destroyed!)" \
-            $((${#disk_menu[@]} / 3 + 6)) 55 1 "${disk_menu[@]}"); then
-        return 1
-    fi
+    sel=$(menu "Select Main Disk" \
+        "Disk to install Arch Linux on.\n\nALL DATA ON IT WILL BE DESTROYED." \
+        "${MAINDISK:-${items[0]}}" "${items[@]}") || return 1
+    [ -n "$sel" ] || return 1
 
-    MAINDISK=$(echo "$sel" | xargs)  # trim whitespace
-
-    # Determine partition prefix: 'p' for NVMe/MMC (nvme0n1p2, mmcblk0p2), '' for SCSI/SATA (sda2)
-    if [[ "$MAINDISK" == nvme* || "$MAINDISK" == mmcblk* ]]; then
-        PART_PREFIX="p"
-    else
-        PART_PREFIX=""
-    fi
-
-    if [ -z "$MAINDISK" ]; then
-        exit_on_error "No disk selected. Aborting."
-    fi
-
-    info_box "Disk Selected" "Main disk: /dev/$MAINDISK\nPartition layout:\n  ${MAINDISK}1 → EFI (1 GB)\n  ${MAINDISK}2 → Btrfs (rest of disk)"
+    MAINDISK="$sel"
+    msg "Disk Selected" "Main disk: /dev/$MAINDISK\n\nLayout:\n  $(efi_part)  EFI   (1 GB)\n  $(root_part)  btrfs (rest, or size you choose)"
 }
 
-# ── Phase 4: LUKS toggle ────────────────────────────────────────────────────
+# ── Phase 3: LUKS ────────────────────────────────────────────────────────────
 
 phase_luks_toggle() {
-    confirm_box "Enable LUKS encryption?\n\nEncrypts the main partition with LUKS.\nRequired for full-disk encryption.\n\nNote: You will be prompted for a passphrase during installation." && \
-        USE_LUKS=1 || USE_LUKS=0
+    local sel default="no"
+    [ "$USE_LUKS" -eq 1 ] && default="yes"
+    sel=$(menu "LUKS Encryption" \
+        "Encrypt the btrfs partition with LUKS2?\n\nYou will set a passphrase that is asked at every boot." \
+        "$default" \
+        "yes" "Enable LUKS2 encryption" \
+        "no"  "No encryption") || return 1
 
-    if [ "$USE_LUKS" -eq 1 ]; then
-        MOUNTDISK="/dev/mapper/linux"
+    if [ "$sel" = "yes" ]; then
+        ask_secret "LUKS Passphrase" "the LUKS passphrase" || return 1
+        LUKS_PASS="$SECRET"
+        USE_LUKS=1
     else
-        MOUNTDISK="/dev/${MAINDISK}${PART_PREFIX}2"
+        USE_LUKS=0
+        LUKS_PASS=""
     fi
 }
 
-# ── Phase 5: Partitioning options ────────────────────────────────────────────
+# ── Phase 4: Partitioning ────────────────────────────────────────────────────
 
-phase_partition_options() {
-    PART_SIZE=$(input_box "Btrfs Partition Size" \
-        "Enter size for the Arch Linux btrfs partition (in GB).\n\nDefaults to the entire remaining disk if left blank.\nEFI boot partition will be 1 GB." \
-        "") || return 1
+phase_partition() {
+    require_disk || return 1
 
-    confirm_box "This will wipe all data on $MAINDISK!\n\nProceed with partitioning?" || return 1
+    local disk_gb
+    disk_gb=$(( $(lsblk -bdno SIZE "/dev/$MAINDISK") / 1024 / 1024 / 1024 ))
+
+    local size
+    while true; do
+        size=$(input "Btrfs Partition Size" \
+            "Size of the btrfs partition in GB (disk is ${disk_gb} GB).\n\nLeave blank to use all remaining space.\nThe EFI partition is 1 GB." \
+            "$PART_SIZE") || return 1
+        size="${size//[[:space:]]/}"; size="${size%[Gg]}"
+        if [ -z "$size" ]; then break; fi
+        if [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -ge 1 ] && [ $((size + 1)) -le "$disk_gb" ]; then break; fi
+        msg "Invalid size" "Enter a whole number of GB between 1 and $((disk_gb - 1)), or leave blank."
+    done
+    PART_SIZE="$size"
+
+    yesno "Confirm Wipe" "This will ERASE ALL DATA on /dev/$MAINDISK!\n\nProceed with partitioning?" || return 1
+
+    log_file "Partitioning /dev/$MAINDISK (size='${PART_SIZE:-rest}')"
+    invalidate_after 3
+    cleanup_mounts
+
+    local end="0"
+    [ -n "$PART_SIZE" ] && end="+${PART_SIZE}G"
+
+    quiet wipefs -af "/dev/$MAINDISK"
+    quiet sgdisk -Z "/dev/$MAINDISK" || { fail "Failed to wipe /dev/$MAINDISK."; return 1; }
+    quiet sgdisk \
+        -n "1:0:+1G" -t 1:ef00 -c 1:EFI \
+        -n "2:0:${end}" -t 2:8304 -c 2:LINUX \
+        "/dev/$MAINDISK" || { fail "Failed to create partitions."; return 1; }
+    quiet partprobe "/dev/$MAINDISK"
+    quiet udevadm settle
+
+    show_text "Partitioning Complete" "$(lsblk -f "/dev/$MAINDISK")"
 }
 
-phase_execute_partitioning() {
-    log_file "Phase 5: Executing partitioning on ${MAINDISK}"
-    # Wipe disk
-    if ! sgdisk -Z "$MAINDISK" &>/dev/null; then
-        exit_on_error "Failed to wipe disk. Aborting."
-    fi
-
-    local PART_CMD
-    if [ -n "${PART_SIZE:-}" ]; then
-        # Remove trailing G/g suffix (validate GB unit)
-        local size_val="${PART_SIZE%G}"
-        size_val="${size_val%g}"
-        # Create partition with user-specified size (relative to partition 1 end)
-        PART_CMD="-n1:0:+1G -t1:ef00 -c1:EFI -n2:+${size_val}G -t2:8304 -c2:LINUX"
-    else
-        # Default: full remaining disk for btrfs
-        PART_CMD="-n1:0:+1G -t1:ef00 -c1:EFI -N2 -t2:8304 -c2:LINUX"
-    fi
-
-    if ! sgdisk $PART_CMD "$MAINDISK" &>/dev/null; then
-        exit_on_error "Failed to create partitions. Aborting."
-    fi
-
-    log_file "Phase 5: Partition table created successfully"
-    info_box "Partitioning Complete" "Partition table created on $MAINDISK:\n\n$(lsblk -f "$MAINDISK")"
-}
-
-# ── Phase 6: Formatting & mounting ───────────────────────────────────────────
+# ── Phase 5: Format & mount ──────────────────────────────────────────────────
 
 phase_format_mount() {
-    # EFI partition
-    if ! mkfs.fat -F32 -n EFI "${MAINDISK}${PART_PREFIX}1" &>/dev/null; then
-        exit_on_error "Failed to format EFI partition. Aborting."
+    require_disk || return 1
+    if [ "$USE_LUKS" -eq 1 ] && [ -z "$LUKS_PASS" ]; then
+        fail "LUKS is enabled but no passphrase is set. Re-run 'LUKS Encryption'."; return 1
+    fi
+    [ -b "$(root_part)" ] || { fail "$(root_part) not found. Run 'Partitioning' first."; return 1; }
+
+    invalidate_after 4
+    cleanup_mounts
+
+    quiet mkfs.fat -F32 -n EFI "$(efi_part)" || { fail "Failed to format the EFI partition."; return 1; }
+
+    if [ "$USE_LUKS" -eq 1 ]; then
+        printf '%s' "$LUKS_PASS" | cryptsetup luksFormat --type luks2 --batch-mode --key-file=- "$(root_part)" \
+            >>"$LOG_FILE" 2>&1 || { fail "LUKS format failed."; return 1; }
+        printf '%s' "$LUKS_PASS" | cryptsetup open --key-file=- "$(root_part)" "$LUKS_NAME" \
+            >>"$LOG_FILE" 2>&1 || { fail "LUKS open failed."; return 1; }
     fi
 
-    # LUKS setup
-    if [ "${USE_LUKS:-0}" -eq 1 ]; then
-        echo "Setting up LUKS encryption..."
-        cryptsetup luksFormat --type luks2 "${MAINDISK}${PART_PREFIX}2" <<< y || \
-            exit_on_error "LUKS format failed. Aborting."
-        cryptsetup open "${MAINDISK}${PART_PREFIX}2" linux || \
-            exit_on_error "LUKS open failed. Aborting."
-    fi
+    local dev
+    dev=$(mount_dev)
+    quiet mkfs.btrfs -f -L LINUX "$dev" || { fail "Failed to format the btrfs partition."; return 1; }
 
-    # Btrfs partition
-    if ! mkfs.btrfs -f -L LINUX "$MOUNTDISK" &>/dev/null; then
-        exit_on_error "Failed to format btrfs partition. Aborting."
-    fi
-
-    # Create subvolumes
-    info_box "Btrfs" "Creating subvolumes..."
-    mount "$MOUNTDISK" /mnt
-    btrfs subvolume create /mnt/@ || true
-    btrfs subvolume create /mnt/@home || true
-    btrfs subvolume create /mnt/@log || true
-    btrfs subvolume create /mnt/@cache || true
+    mount "$dev" /mnt >>"$LOG_FILE" 2>&1 || { fail "Could not mount $dev."; return 1; }
+    local sv
+    for sv in @ @home @log @cache; do
+        btrfs subvolume create "/mnt/$sv" >>"$LOG_FILE" 2>&1 || { fail "Failed to create subvolume $sv."; return 1; }
+    done
     umount /mnt
 
-    # Mount subvolumes
-    mount -o noatime,ssd,discard,compress=zstd,subvol=@ "$MOUNTDISK" /mnt
-    mkdir -p /mnt/{efi,home,var}
-    mount -o noatime,ssd,discard,compress=zstd,subvol=@home "$MOUNTDISK" /mnt/home
-    mkdir -p /mnt/var/log /mnt/var/cache
-    mount -o noatime,ssd,discard,compress=zstd,subvol=@log "$MOUNTDISK" /mnt/var/log
-    mount -o noatime,ssd,discard,compress=zstd,subvol=@cache "$MOUNTDISK" /mnt/var/cache
-    mount "${MAINDISK}${PART_PREFIX}1" /mnt/efi
+    mount -o "$BTRFS_OPTS,subvol=@" "$dev" /mnt || { fail "Failed to mount subvolume @."; return 1; }
+    mkdir -p /mnt/efi /mnt/home /mnt/var/log /mnt/var/cache
+    mount -o "$BTRFS_OPTS,subvol=@home"  "$dev" /mnt/home      || { fail "Failed to mount @home.";  return 1; }
+    mount -o "$BTRFS_OPTS,subvol=@log"   "$dev" /mnt/var/log   || { fail "Failed to mount @log.";   return 1; }
+    mount -o "$BTRFS_OPTS,subvol=@cache" "$dev" /mnt/var/cache || { fail "Failed to mount @cache."; return 1; }
+    mount -o fmask=0077,dmask=0077 "$(efi_part)" /mnt/efi      || { fail "Failed to mount the EFI partition."; return 1; }
 
-    info_box "Filesystem Layout" "Mounts complete:\n\n$(lsblk -f)"
+    show_text "Filesystem Layout" "$(lsblk -f "/dev/$MAINDISK")"
 }
 
-# ── Phase 7: Country selector for reflector ──────────────────────────────────
+# ── Phase 6: Mirrors ─────────────────────────────────────────────────────────
 
-phase_country_select() {
-    local country_menu=(
-        "0" "Australia (AU)"
-        "1" "Germany (DE)"
-        "2" "United Kingdom (GB)"
-        "3" "United States (US)"
-        "4" "France (FR)"
-        "5" "Canada (CA)"
-        "6" "Japan (JP)"
-        "7" "New Zealand (NZ)"
-        "8" "Netherlands (NL)"
-        "9" "Switzerland (CH)"
-    )
+phase_mirrors() {
+    local sel
+    sel=$(menu "Mirror Country" "Country to pick fast mirrors from:" "$REFLECTOR_COUNTRY" \
+        "AU" "Australia" \
+        "DE" "Germany" \
+        "GB" "United Kingdom" \
+        "US" "United States" \
+        "FR" "France" \
+        "CA" "Canada" \
+        "JP" "Japan" \
+        "NZ" "New Zealand" \
+        "NL" "Netherlands" \
+        "CH" "Switzerland" \
+        "OTHER" "Type a country code...") || return 1
 
-    $DIALOG --title "Select Country for Mirror List" --menu \
-        "Choose your country to select mirrors (for faster downloads):\n\n$(printf '  %s) %-40s\n' "${country_menu[@]}")\n\nLeave blank to type a custom country code." \
-        20 65 10 "${country_menu[@]}" 2>"$TMP_DIR/country_sel"
-
-    if [ $? -ne 0 ]; then return 1; fi
-
-    local sel=$($DIALOG --stdout "$(cat "$TMP_DIR/country_sel")") || return 1
-    case "$sel" in
-        0) REFLECTOR_COUNTRY="AU" ;;
-        1) REFLECTOR_COUNTRY="DE" ;;
-        2) REFLECTOR_COUNTRY="GB" ;;
-        3) REFLECTOR_COUNTRY="US" ;;
-        4) REFLECTOR_COUNTRY="FR" ;;
-        5) REFLECTOR_COUNTRY="CA" ;;
-        6) REFLECTOR_COUNTRY="JP" ;;
-        7) REFLECTOR_COUNTRY="NZ" ;;
-        8) REFLECTOR_COUNTRY="NL" ;;
-        9) REFLECTOR_COUNTRY="CH" ;;
-        *)
-            REFLECTOR_COUNTRY=$($DIALOG --stdout --title "Custom Country" \
-                --inputbox "Enter country code (e.g., IE, BR, IN):" 8 50) || return 1
-            ;;
-    esac
-
-    if [ -z "$REFLECTOR_COUNTRY" ]; then
-        exit_on_error "No country selected. Aborting."
+    if [ "$sel" = "OTHER" ]; then
+        while true; do
+            sel=$(input "Custom Country" "Enter a 2-letter country code (e.g. IE, BR, IN):") || return 1
+            sel=$(echo "$sel" | tr '[:lower:]' '[:upper:]' | xargs)
+            [[ "$sel" =~ ^[A-Z]{2}$ ]] && break
+            msg "Invalid" "Country code must be two letters."
+        done
     fi
+    REFLECTOR_COUNTRY="$sel"
+
+    run_logged "Mirrors ($REFLECTOR_COUNTRY)" \
+        reflector --country "$REFLECTOR_COUNTRY" --age 24 --protocol https,http \
+                  --sort rate --save /etc/pacman.d/mirrorlist \
+        || { fail "reflector failed. See $LOG_FILE."; return 1; }
 }
 
-phase_execute_reflector() {
-    info_box "Mirrors" "Selecting mirrors for $REFLECTOR_COUNTRY..."
-    reflector -c "$REFLECTOR_COUNTRY" -a 24 --p http,https --sort rate --save /etc/pacman.d/mirrorlist
-    info_box "Mirrors Set" "Mirror list updated:\n$(head -5 /etc/pacman.d/mirrorlist)"
-}
+# ── Phase 7: Pacstrap (+ ucode/mesa auto-detect, zram) ───────────────────────
 
-# ── Phase 8: Package selection (ucode auto-detect + mesa) ────────────────────
+phase_pacstrap() {
+    mountpoint -q /mnt || { fail "Nothing is mounted at /mnt. Complete 'Format & Mount' first."; return 1; }
 
-phase_auto_detect_packages() {
-    local extra_pkgs=()
+    local pkgs=(base linux linux-firmware btrfs-progs cryptsetup base-devel pacman-contrib
+                nano git unzip sbctl systemd-ukify networkmanager sudo openssh
+                bluez bluez-utils dialog zram-generator)
+    local notes=""
 
-    # Detect CPU for ucode
     if lscpu | grep -qi "GenuineIntel"; then
-        info_box "CPU Detected" "Intel CPU found — intel-ucode will be installed."
-        extra_pkgs+=(intel-ucode)
+        pkgs+=(intel-ucode); notes+="  intel-ucode (Intel CPU)\n"
     elif lscpu | grep -qi "AuthenticAMD"; then
-        info_box "CPU Detected" "AMD CPU found — amd-ucode will be installed."
-        extra_pkgs+=(amd-ucode)
+        pkgs+=(amd-ucode);   notes+="  amd-ucode (AMD CPU)\n"
+    fi
+    if lspci 2>/dev/null | grep -Ei 'vga|3d|display' | grep -Eqi 'amd|ati|radeon'; then
+        pkgs+=(mesa);        notes+="  mesa (AMD GPU)\n"
     fi
 
-    # Detect AMD GPU (check for amdgpu/radeon kernel modules)
-    if lsmod | grep -qE 'amdgpu|radeon'; then
-        info_box "GPU Detected" "AMD GPU detected — mesa will be installed."
-        extra_pkgs+=(mesa)
-    fi
+    yesno "Pacstrap" "Install the base system into /mnt.\n\nAuto-detected extras:\n${notes:-  (none)\n}\nThis can take several minutes. Continue?" || return 1
 
-    # Let the user see what was auto-detected
-    local pkg_list="base linux linux-firmware pacman-contrib base-devel util-linux nano cryptsetup btrfs-progs git unzip sbctl networkmanager sudo openssh efibootmgr bluez bluez-utils dialog"
-    if [ ${#extra_pkgs[@]} -gt 0 ]; then
-        info_box "Auto-detected Packages" "Extra packages:\n$(printf '  %s\n' "${extra_pkgs[@]}")\n\nThese will be added to the pacstrap command."
-        pkg_list+=" ${extra_pkgs[*]}"
-    fi
+    log_file "pacstrap: ${pkgs[*]}"
+    run_logged "Pacstrap" pacstrap -K /mnt "${pkgs[@]}" \
+        || { fail "pacstrap failed. See $LOG_FILE."; return 1; }
 
-    echo "$pkg_list" > "$TMP_DIR/base_pkgs"
-    printf '%s\n' "${extra_pkgs[@]}" > "$TMP_DIR/extra_pkgs"
-}
-
-# ── Phase 9: pacstrap + zram setup ───────────────────────────────────────────
-
-phase_pacstrap_zram() {
-    local pkgs
-    read -ra pkgs < "$TMP_DIR/base_pkgs"
-
-    info_box "Pacstrap" "Installing base system...\nThis may take several minutes."
-
-    # Use gauge for progress during pacstrap (background job feeds percentage)
-    gauge_progress "pacstrap -K /mnt ${pkgs[*]}" &
-    local pgpid=$!
-
-    set +e
-    pacstrap -K /mnt "${pkgs[@]}" 2>&1 | while read -r line; do
-        echo "$line" >&2
-        # Simulate progress with gauge updates
-        sleep 0.5
-        echo "=== Pacstrap ongoing ===" >&3
-    done
-    set -e
-
-    wait $pgpid 2>/dev/null || true
-
-    if [ $? -ne 0 ]; then
-        exit_on_error "Pacstrap failed. Aborting."
-    fi
-
-    # zram-generator
-    pacstrap /mnt zram-generator
     cat > /mnt/etc/systemd/zram-generator.conf << 'ZRAMEOF'
 [zram0]
 zram-size = ram / 2
 compression-algorithm = zstd
 swap-priority = 100
 ZRAMEOF
-    systemctl enable systemd-zram-generator.service
-
-    info_box "Packages Installed" "Base system and zram-generator installed successfully."
+    # zram-generator is a systemd generator: the config above is all it needs.
 }
 
-# ── Phase 10: fstab + locale selector ────────────────────────────────────────
+# ── Phase 8: fstab ───────────────────────────────────────────────────────────
 
-phase_fstab_locale() {
-    genfstab -U /mnt >> /mnt/etc/fstab
-    info_box "fstab" "Generated /etc/fstab:"
-    dialog --title "/etc/fstab" --textbox /mnt/etc/fstab 16 70
+phase_fstab() {
+    require_target || return 1
+    genfstab -U /mnt > /mnt/etc/fstab || { fail "genfstab failed."; return 1; }
+    log_file "fstab generated"
+    _dialog --title "/etc/fstab" --textbox /mnt/etc/fstab "$DLG_H" "$DLG_W"
 }
 
-phase_locale_select() {
-    local locale_menu=(
-        "0" "en_AU.UTF-8 - English (Australia)"
-        "1" "en_US.UTF-8 - English (United States)"
-        "2" "en_GB.UTF-8 - English (United Kingdom)"
-        "3" "de_DE.UTF-8 - German (Deutschland)"
-        "4" "fr_FR.UTF-8 - French (France)"
-        "5" "es_ES.UTF-8 - Spanish (España)"
-        "6" "ja_JP.UTF-8 - Japanese (日本語)"
-        "7" "zh_CN.UTF-8 - Chinese (China)"
-    )
+# ── Phase 9: Locale, timezone, keymap ────────────────────────────────────────
 
-    $DIALOG --title "Select Locales" --checklist \
-        "Choose one or more locales to enable:\n\n$(printf '  %s) %-40s\n' "${locale_menu[@]}")\nLeave unchecked for none." \
-        20 70 8 "${locale_menu[@]}" 2>"$TMP_DIR/locale_sel"
+phase_locale() {
+    require_target || return 1
 
-    if [ $? -ne 0 ]; then return 1; fi
+    local out
+    out=$(checklist "Select Locales" "Locales to enable (Space to toggle).\nThe first one selected becomes the system language." \
+        "en_AU.UTF-8" "English (Australia)"      on \
+        "en_US.UTF-8" "English (United States)"  off \
+        "en_GB.UTF-8" "English (United Kingdom)" off \
+        "de_DE.UTF-8" "German"                   off \
+        "fr_FR.UTF-8" "French"                   off \
+        "es_ES.UTF-8" "Spanish"                  off \
+        "ja_JP.UTF-8" "Japanese"                 off \
+        "zh_CN.UTF-8" "Chinese (China)"          off) || return 1
 
-    local selections=$($DIALOG --stdout "$(cat "$TMP_DIR/locale_sel")") || return 1
-    # Map selection indices back to locale names
-    local locales=()
-    case "$selections" in
-        *0*) locales+=(en_AU.UTF-8) ;;
-        *1*) locales+=(en_US.UTF-8) ;;
-        *2*) locales+=(en_GB.UTF-8) ;;
-        *3*) locales+=(de_DE.UTF-8) ;;
-        *4*) locales+=(fr_FR.UTF-8) ;;
-        *5*) locales+=(es_ES.UTF-8) ;;
-        *6*) locales+=(ja_JP.UTF-8) ;;
-        *7*) locales+=(zh_CN.UTF-8) ;;
-    esac
+    local locales=() loc
+    while IFS= read -r loc; do [ -n "$loc" ] && locales+=("$loc"); done <<< "$out"
 
-    # Handle "show all" option — let user type additional locales
-    local additional=$($DIALOG --stdout --title "Additional Locales" \
-        --inputbox "Enter additional locales (comma-separated, e.g., pt_BR.UTF-8, it_IT.UTF-8):\n(Leave blank if none)" 10 60) || return 1
-
-    IFS=',' read -ra extra_locales <<< "$additional"
-    for loc in "${extra_locales[@]}"; do
-        loc=$(echo "$loc" | xargs)  # trim whitespace
-        [ -z "$loc" ] && continue
-        locales+=("$loc")
+    local extra
+    extra=$(input "Additional Locales" "Extra locales, comma-separated\n(e.g. pt_BR.UTF-8, it_IT.UTF-8).\nLeave blank for none.") || return 1
+    local -a extras
+    IFS=',' read -ra extras <<< "$extra"
+    for loc in "${extras[@]}"; do
+        loc=$(echo "$loc" | xargs)
+        [ -n "$loc" ] && locales+=("$loc")
     done
 
-    # Enable selected locales in locale.gen
-    # The pattern un-comments lines starting with optional whitespace + #:
-    #   ^\s*#\?en_US.UTF-8  →  en_US.UTF-8
-    local sed_args=()
+    if [ ${#locales[@]} -eq 0 ]; then
+        msg "No locale" "Select at least one locale."; return 1
+    fi
+
+    local tz
+    while true; do
+        tz=$(input "Timezone" "Timezone (Region/City, e.g. Australia/Sydney):" "$TIMEZONE") || return 1
+        [ -f "/usr/share/zoneinfo/$tz" ] && break
+        msg "Invalid timezone" "'$tz' not found in /usr/share/zoneinfo."
+    done
+    TIMEZONE="$tz"
+
+    # Enable locales: lines look like '#en_AU.UTF-8 UTF-8'
+    local missing=""
     for loc in "${locales[@]}"; do
-        local short="${loc%%.*}"          # e.g. "en_US" from "en_US.UTF-8"
-        sed_args+=("-e" "/^#*[[:space:]]*${short}/s/^#*[[:space:]]*//" "/mnt/etc/locale.gen")
-    done
-    if [ ${#sed_args[@]} -gt 0 ]; then
-        sed -i "${sed_args[@]}" /mnt/etc/locale.gen
-    fi
-
-    # Set primary locale (first selection)
-    export PRIMARY_LOCALE="${locales[0]:-en_AU.UTF-8}"
-}
-
-# ── Phase 11: hostname + user setup ───────────────────────────────────────────
-
-phase_hostname_user() {
-    HOSTNAME=$(input_box "Hostname" "Enter the hostname for this system:" "$HOSTNAME") || return 1
-    if [ -z "$HOSTNAME" ]; then
-        exit_on_error "No hostname provided. Aborting."
-    fi
-
-    USERNAME=$(input_box "Username" "Enter the primary username (no spaces):" "$USERNAME") || return 1
-    if [ -z "$USERNAME" ]; then
-        exit_on_error "No username provided. Aborting."
-    fi
-
-    ROOT_PASS=$(password_box "Root Password" "Enter root password:") || \
-        exit_on_error "No root password set. Aborting."
-
-    USER_PASS=$(password_box "User Password" "Enter password for '$USERNAME':") || \
-        exit_on_error "No user password set. Aborting."
-
-    USER_PASS_CONFIRM=$(password_box "Password Confirmation" "Re-enter password for '$USERNAME':") || \
-        exit_on_error "Passwords did not match or cancelled. Aborting."
-
-    if [ "$USER_PASS" != "$USER_PASS_CONFIRM" ]; then
-        exit_on_error "Passwords do not match!" >&2
-    fi
-}
-
-phase_execute_hostname_user() {
-    # Hostname
-    echo "$HOSTNAME" > /mnt/etc/hostname
-    sed -i "s/^127\.0\.0\.1.*localhost/$1\tlocalhost/" /mnt/etc/hosts 2>/dev/null || true
-    dialog --title "Setting hostname..." --gauge "" 3 50 < <(
-        systemd-firstboot --root /mnt --host-name "$HOSTNAME" 2>&1
-        echo "=== Hostname set ==="
-    )
-
-    # Locale generation
-    locale-gen > /dev/null 2>&1
-    hwclock --systohc
-    dialog --title "Locales generated..." --gauge "" 3 50 < <(
-        echo "=== Done ==="
-    )
-
-    # Root password
-    echo "root:$ROOT_PASS" | chpasswd > /dev/null 2>&1
-
-    # User creation
-    useradd -m "$USERNAME"
-    usermod -aG wheel,power,storage,users "$USERNAME"
-
-    # Add optional groups (video, render) if they exist on the system
-    for grp in video render; do
-        if getent group "$grp" &>/dev/null; then
-            usermod -aG "$grp" "$USERNAME"
+        local esc="${loc//./\\.}"
+        if grep -q "^#\?${esc} " /mnt/etc/locale.gen; then
+            sed -i "s/^#\(${esc} \)/\1/" /mnt/etc/locale.gen
+        else
+            missing+="  $loc\n"
         fi
     done
+    [ -z "$missing" ] || msg "Unknown locales" "Not found in locale.gen (skipped):\n$missing"
 
-    echo "$USERNAME:$USER_PASS" | chpasswd > /dev/null 2>&1
+    PRIMARY_LOCALE="${locales[0]}"
+    echo "LANG=$PRIMARY_LOCALE" > /mnt/etc/locale.conf
+    echo "KEYMAP=$KEYMAP"       > /mnt/etc/vconsole.conf
+    ln -sf "../usr/share/zoneinfo/$TIMEZONE" /mnt/etc/localtime
 
-    # Sudoers
-    sed -i 's/^#%wheel ALL=(ALL) ALL/%wheel ALL=(ALL) ALL/' /mnt/etc/sudoers
-
-    local GROUP_LIST="wheel, power, storage, users"
-    if getent group video &>/dev/null; then GROUP_LIST="$GROUP_LIST, video"; fi
-    if getent group render &>/dev/null; then GROUP_LIST="$GROUP_LIST, render"; fi
-    info_box "User Created" "Root password set\nUsername: $USERNAME\nGroups: $GROUP_LIST\nSudo: enabled (NOPASSWD removed, requires password)"
+    run_logged "Generating locales" arch-chroot /mnt locale-gen \
+        || { fail "locale-gen failed."; return 1; }
 }
 
-# ── Phase 12: Boot config + mkinitcpio ───────────────────────────────────────
+# ── Phase 10: Hostname + user ────────────────────────────────────────────────
+
+phase_hostname_user() {
+    require_target || return 1
+
+    local host user
+    while true; do
+        host=$(input "Hostname" "Hostname for this system:" "$HOST_NAME") || return 1
+        [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] && break
+        msg "Invalid hostname" "Use letters, digits and hyphens only."
+    done
+    while true; do
+        user=$(input "Username" "Primary username (lowercase, no spaces):" "$USER_NAME") || return 1
+        [[ "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && [ "$user" != "root" ] && break
+        msg "Invalid username" "Start with a lowercase letter or _, then lowercase letters, digits, - or _."
+    done
+
+    ask_secret "Root Password" "the root password" || return 1
+    local root_pass="$SECRET"
+    ask_secret "User Password" "the password for '$user'" || return 1
+    local user_pass="$SECRET"
+
+    HOST_NAME="$host"
+    USER_NAME="$user"
+
+    echo "$HOST_NAME" > /mnt/etc/hostname
+    cat > /mnt/etc/hosts << EOF
+127.0.0.1   localhost
+::1         localhost
+127.0.1.1   $HOST_NAME.localdomain $HOST_NAME
+EOF
+
+    echo "root:$root_pass" | arch-chroot /mnt chpasswd || { fail "Failed to set the root password."; return 1; }
+
+    # Only use groups that exist on the new system
+    local grp groups=()
+    for grp in wheel users storage power video audio render; do
+        arch-chroot /mnt getent group "$grp" &>/dev/null && groups+=("$grp")
+    done
+    local grp_csv
+    grp_csv=$(IFS=,; echo "${groups[*]}")
+
+    if arch-chroot /mnt id "$USER_NAME" &>/dev/null; then
+        arch-chroot /mnt usermod -aG "$grp_csv" "$USER_NAME" || { fail "usermod failed."; return 1; }
+    else
+        arch-chroot /mnt useradd -m -G "$grp_csv" "$USER_NAME" || { fail "useradd failed."; return 1; }
+    fi
+    echo "$USER_NAME:$user_pass" | arch-chroot /mnt chpasswd || { fail "Failed to set the user password."; return 1; }
+
+    mkdir -p /mnt/etc/sudoers.d
+    echo '%wheel ALL=(ALL:ALL) ALL' > /mnt/etc/sudoers.d/10-wheel
+    chmod 440 /mnt/etc/sudoers.d/10-wheel
+
+    msg "User Created" "Hostname: $HOST_NAME\nUser: $USER_NAME\nGroups: ${grp_csv//,/, }\n\nRoot password set.\nSudo: members of 'wheel' (password required)."
+}
+
+# ── Phase 11: mkinitcpio hooks, UKI preset, kernel cmdline ───────────────────
 
 phase_boot_config() {
-    # Set default btrfs subvolume dynamically
-    ROOT_SUBVOL=$(btrfs subvolume list /mnt | awk '$NF == "@" {print $1; exit}')
-    if [ -z "$ROOT_SUBVOL" ]; then
-        exit_on_error "Could not find root subvolume '@'. Aborting."
-    fi
-    btrfs subvolume set-default "$ROOT_SUBVOL" /mnt
+    require_target || return 1
+    require_disk || return 1
 
-    mkdir -p /etc/cmdline.d
-    echo "rootflags=subvol=@ quiet rw" > /etc/cmdline.d/root.conf
+    local uuid
+    uuid=$(blkid -s UUID -o value "$(root_part)")
+    [ -n "$uuid" ] || { fail "Could not read the UUID of $(root_part)."; return 1; }
 
-    info_box "Boot Config" "Btrfs default subvolume: $ROOT_SUBVOL\nKernel cmdline: rootflags=subvol=@ quiet rw\n\nEdit mkinitcpio.conf in chroot:"
-}
-
-phase_mkinitcpio() {
-    # Build mkinitcpio hooks based on LUKS mode
-    local hooks="base systemd autodetect modconf kms keyboard sd-vconsole sd-lvm2 filesystems fsck"
-    if [ "${USE_LUKS:-0}" -eq 1 ]; then
-        hooks="base systemd autodetect modconf kms keyboard sd-vconsole sd-encrypt block filesystems resume fsck"
+    local hooks cmdline
+    if [ "$USE_LUKS" -eq 1 ]; then
+        hooks="base systemd autodetect microcode modconf kms keyboard sd-vconsole block sd-encrypt filesystems fsck"
+        cmdline="rd.luks.name=${uuid}=${LUKS_NAME} root=/dev/mapper/${LUKS_NAME} rootflags=subvol=@ rw quiet"
+    else
+        hooks="base systemd autodetect microcode modconf kms keyboard sd-vconsole block filesystems fsck"
+        cmdline="root=UUID=${uuid} rootflags=subvol=@ rw quiet"
     fi
 
-    # Update mkinitcpio.conf HOOKS line
-    sed -i "s/^HOOKS=.*/HOOKS=($hooks)/" /mnt/etc/mkinitcpio.conf
+    sed -i "s|^HOOKS=.*|HOOKS=($hooks)|" /mnt/etc/mkinitcpio.conf
+    grep -q "^HOOKS=($hooks)" /mnt/etc/mkinitcpio.conf || { fail "Could not update HOOKS in mkinitcpio.conf."; return 1; }
 
-    info_box "mkinitcpio Config" "Hooks configured:\n\n$hooks\n\nIf using LUKS, ensure 'sd-encrypt' and 'resume' hooks are present.\nEdit in chroot if needed."
+    mkdir -p /mnt/etc/cmdline.d
+    echo "$cmdline" > /mnt/etc/cmdline.d/root.conf
+
+    # Build Unified Kernel Images straight onto the ESP (systemd-boot auto-detects them)
+    cat > /mnt/etc/mkinitcpio.d/linux.preset << 'PRESETEOF'
+# mkinitcpio preset for the 'linux' kernel — Unified Kernel Image output
+ALL_config="/etc/mkinitcpio.conf"
+ALL_kver="/boot/vmlinuz-linux"
+
+PRESETS=('default' 'fallback')
+
+default_uki="/efi/EFI/Linux/arch-linux.efi"
+
+fallback_uki="/efi/EFI/Linux/arch-linux-fallback.efi"
+fallback_options="-S autodetect"
+PRESETEOF
+
+    msg "Boot Config" "mkinitcpio HOOKS:\n$hooks\n\nKernel cmdline:\n$cmdline\n\nUKI output: /efi/EFI/Linux/"
 }
 
-# ── Phase 13: Chroot + services ──────────────────────────────────────────────
+# ── Phase 12: Chroot setup (services, upgrade, initramfs, bootloader) ────────
 
 phase_chroot() {
-    # Run chroot commands via arch-chroot
-    local chroot_script="$TMP_DIR/chroot-setup.sh"
-    cat > "$chroot_script" << 'CHROOTEOF'
+    require_target || return 1
+
+    yesno "Chroot Setup" "This will:\n  - Set clock, enable core services\n  - Enable [multilib]\n  - Full upgrade (pacman -Syu)\n  - Build the UKI (mkinitcpio)\n  - Install systemd-boot\n\nProceed?" || return 1
+
+    cat > /mnt/root/chroot-setup.sh << 'CHROOTEOF'
 #!/usr/bin/bash
 set -e
 
-# Generate locales & time
-locale-gen
-hwclock --systohc
+hwclock --systohc || echo "WARNING: hwclock failed (continuing)"
 
-# Set passwords (already done pre-chroot, but ensure root)
-echo "=== Chroot ready ==="
-
-# Enable services
-systemctl enable systemd-resolved
-systemctl enable systemd-timesyncd
-systemctl enable NetworkManager
+systemctl enable NetworkManager.service
+systemctl enable systemd-timesyncd.service
 systemctl enable bluetooth.service
-systemctl mask systemd-networkd
-systemctl enable fstrim.timer 2>/dev/null || true
+systemctl enable fstrim.timer
 
-# Modify pacman.conf (enable multilib)
-sed -i '/^\[multilib\]/,/^\[/s/^#//' /etc/pacman.conf
+# Enable [multilib]
+sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
 
-# Full upgrade
 pacman -Syu --noconfirm
 
-# Generate initramfs
+# Remove classic initramfs images generated by pacstrap (we boot a UKI)
+rm -f /boot/initramfs-linux.img /boot/initramfs-linux-fallback.img
+
+mkdir -p /efi/EFI/Linux
 mkinitcpio -P
 
-# Bootloader
 bootctl install --esp-path=/efi
-
-    # ── Inject one-time .profile hook (runs PostInstall on first root login) ──
-    cat >> /root/.profile << 'PROFILEHOOK'
-
-# ── One-time Post-Install launcher (auto-generates on Arch install) ──
-if [ -z "$_POSTINSTALL_LAUNCHED" ]; then
-    _POSTINSTALL_LAUNCHED=1
-    _FLAG_FILE="/root/.postinstall_done"
-    _SCRIPT="/root/PostInstall-ArchLinux.sh"
-    if [ ! -f "$_FLAG_FILE" ] && [ -x "$_SCRIPT" ]; then
-        bash "$_SCRIPT"
-        touch "$_FLAG_FILE"
-    fi
-    unset _POSTINSTALL_LAUNCHED
-fi
-PROFILEHOOK
 
 echo "=== Chroot setup complete ==="
 CHROOTEOF
 
-    chmod +x "$chroot_script"
-
-    info_box "Chroot Setup" "This will:\n  • Generate locales & set time\n  • Enable core services\n  • Run full system upgrade (pacman -Syu)\n  • Build initramfs (mkinitcpio)\n  • Install systemd-boot bootloader\n\nProceed to chroot?" || return 1
-
-    gauge_progress "arch-chroot /mnt bash $chroot_script" &
-    local pgpid=$!
-
-    arch-chroot /mnt bash "$chroot_script" | tee "$TMP_DIR/chroot.log"
-    wait $pgpid 2>/dev/null || true
-
-    info_box "Chroot Complete" "Setup log:\n$(cat "$TMP_DIR/chroot.log")"
+    run_logged "Chroot Setup" arch-chroot /mnt bash /root/chroot-setup.sh
+    local rc=$?
+    rm -f /mnt/root/chroot-setup.sh
+    [ $rc -eq 0 ] || { fail "Chroot setup failed (exit $rc). See $LOG_FILE."; return 1; }
 }
 
-# ── Phase 14: Bootloader loader.conf ─────────────────────────────────────────
+# ── Phase 13: loader.conf ────────────────────────────────────────────────────
 
 phase_loader_conf() {
-    local timeout_input
-    timeout_input=$($DIALOG --stdout --title "Boot Timeout" \
-        --inputbox "Set bootloader timeout in seconds (recommended: at least 3):" \
-        8 60 "5") || return 1
+    require_target || return 1
 
-    timeout_input=$(echo "$timeout_input" | xargs)
-    if [ -z "$timeout_input" ] || ! [[ "$timeout_input" =~ ^[0-9]+$ ]]; then
-        timeout_input=5
-    fi
+    local t
+    while true; do
+        t=$(input "Boot Timeout" "Bootloader menu timeout in seconds (recommended: at least 3):" "$BOOT_TIMEOUT") || return 1
+        [[ "$t" =~ ^[0-9]+$ ]] && break
+        msg "Invalid" "Enter a whole number."
+    done
+    BOOT_TIMEOUT="$t"
 
-    mkdir -p /efi/EFI/Linux
-    cat > /efi/loader/loader.conf << EOF
+    mkdir -p /mnt/efi/loader
+    cat > /mnt/efi/loader/loader.conf << EOF
 # systemd-boot configuration
-timeout $timeout_input
+timeout $BOOT_TIMEOUT
 editor no
 EOF
 
-    info_box "Bootloader Config" "Bootloader timeout: ${timeout_input}s\nLoaded from /efi/loader/loader.conf:\n$(cat /efi/loader/loader.conf)"
+    msg "Bootloader Config" "/efi/loader/loader.conf:\n\n$(cat /mnt/efi/loader/loader.conf)\n\nUKIs found:\n$(ls /mnt/efi/EFI/Linux 2>/dev/null)"
 }
 
-# ── Phase 15: Fetch Post-Install Script ─────────────────────────────────────
+# ── Phase 14: Fetch post-install script ──────────────────────────────────────
 
 phase_fetch_postinstall() {
-    local GITHUB_BASE="https://raw.githubusercontent.com/PaulTizzone/HelperScripts/main/Linux/ArchLinux"
-    local POSTINSTALL_URL="${GITHUB_BASE}/PostInstall-ArchLinux.sh"
-    local DEST="/root/PostInstall-ArchLinux.sh"
+    require_target || return 1
+    local dest="/mnt/root/PostInstall-ArchLinux.sh"
 
-    echo "Fetching Post-Install script from ${POSTINSTALL_URL} ..."
+    if ! curl -fSL --connect-timeout 10 --max-time 60 "$POSTINSTALL_URL" -o "$dest" 2>>"$LOG_FILE"; then
+        msg "Post-Install" "WARNING: Could not download the Post-Install script.\nContinuing without it; you can fetch it later from:\n$POSTINSTALL_URL"
+        return 0   # non-fatal
+    fi
+    chmod +x "$dest"
 
-    if ! curl -fSL --connect-timeout 10 --max-time 30 "$POSTINSTALL_URL" -o "$DEST" 2>/dev/null; then
-        log "WARNING: Could not fetch the Post-Install script.\nPlease ensure you have internet connectivity and retry later." >&2
-        return 0  # non-fatal — let user proceed without it
+    # One-time launcher on first interactive root login (added only once)
+    if ! grep -q "ARCH-INSTALLER POSTINSTALL HOOK" /mnt/root/.profile 2>/dev/null; then
+        cat >> /mnt/root/.profile << 'PROFILEHOOK'
+
+# ARCH-INSTALLER POSTINSTALL HOOK — runs PostInstall once on first root login
+case $- in
+    *i*)
+        if [ -t 0 ] && [ ! -f /root/.postinstall_done ] && [ -x /root/PostInstall-ArchLinux.sh ]; then
+            bash /root/PostInstall-ArchLinux.sh && touch /root/.postinstall_done
+        fi
+        ;;
+esac
+PROFILEHOOK
     fi
 
-    chmod +x "$DEST"
-
-    local filesize
-    filesize=$(wc -c < "$DEST")
-    info_box "Post-Install Script" "Successfully downloaded to ${DEST}\nSize: ${filesize} bytes\n\nThis script will remain available after reboot for manual execution."
+    msg "Post-Install Script" "Downloaded to /root/PostInstall-ArchLinux.sh ($(wc -c < "$dest") bytes).\n\nIt will launch automatically on your first root login."
 }
 
-# ── Phase 16: Review + reboot ────────────────────────────────────────────────
+# ── Phase 15: Review + reboot ────────────────────────────────────────────────
 
 phase_review_reboot() {
     local review=""
-    review+="HOSTNAME: $HOSTNAME\n"
-    review+="USERNAME: $USERNAME\n"
-    review+="MAIN DISK: ${MAINDISK}\n"
-    review+="LUKS ENCRYPTION: $( [ "${USE_LUKS:-0}" -eq 1 ] && echo "YES" || echo "NO")\n"
-    local part_size_display="Full disk (all remaining space)"
-    [ -n "${PART_SIZE:-}" ] && part_size_display="${PART_SIZE} GB (leaving unallocated)"
-    review+="BTRFS PARTITION SIZE: ${part_size_display}\n"
-    review+="REFLECTOR COUNTRY: $REFLECTOR_COUNTRY\n"
-    review+="PRIMARY LOCALE: $PRIMARY_LOCALE\n"
+    review+="Hostname:      $HOST_NAME\n"
+    review+="Username:      $USER_NAME\n"
+    review+="Main disk:     /dev/$MAINDISK\n"
+    review+="LUKS:          $([ "$USE_LUKS" -eq 1 ] && echo YES || echo NO)\n"
+    review+="Btrfs size:    $([ -n "$PART_SIZE" ] && echo "${PART_SIZE} GB" || echo "rest of disk")\n"
+    review+="Mirrors:       $REFLECTOR_COUNTRY\n"
+    review+="Locale:        $PRIMARY_LOCALE\n"
+    review+="Timezone:      $TIMEZONE\n"
+    review+="Post-Install:  $([ -x /mnt/root/PostInstall-ArchLinux.sh ] && echo downloaded || echo "not downloaded")\n"
 
-    info_box "Installation Summary" "$review"
+    yesno "Installation Summary" "${review}\nReboot now?\n(Choose No to go back to the phase menu.)\nRemove the install media before booting." || return 1
 
-    local postinstall_path="/root/PostInstall-ArchLinux.sh"
-    [ -f "$postinstall_path" ] && local has_postinstall="YES" || local has_postinstall="NO"
-
-    confirm_box "Review complete. Ready to reboot?\n\n${has_postinstall:+"A Post-Install script has been downloaded."}\nWhen ready, the system will sync and reboot.\nRemove the install media before booting." && \
-        echo "reboot" > "$TMP_DIR/action" || return 1
-
-    # Pre-reboot message — instruct user to log in as root on first boot
-    info_box "Next Steps" "On first boot:\n\n  1. Log in as **root**\n  2. The Post-Install script will launch automatically (if downloaded)\n  3. Alternatively, run manually: bash $postinstall_path\n\nThe script configures AUR helpers, desktop enhancements,\nprinting services, and other post-install customizations."
+    cp "$LOG_FILE" /mnt/root/arch-installer.log 2>/dev/null
+    sync
+    msg "Next Steps" "After reboot:\n\n  1. Log in as root\n  2. The Post-Install script launches automatically\n     (or run: bash /root/PostInstall-ArchLinux.sh)"
+    cleanup_mounts
+    reboot
+    exit 0
 }
 
-# ── Main Execution Flow ─────────────────────────────────────────────────────
+# ── Phase table & state ──────────────────────────────────────────────────────
 
-echo "=== Arch Linux Installer (dialog TUI) ==="
-
-# Initialise default values
-USE_LUKS=0
-PART_SIZE=""
-REFLECTOR_COUNTRY="AU"
-PRIMARY_LOCALE="en_AU.UTF-8"
-HOSTNAME="archlinux"
-USERNAME=""
-
-# Build menu items
-PHASES=(
-    "1" "Prerequisites (network, UEFI)"
-    "2" "Select Main Disk"
-    "3" "LUKS Encryption Toggle"
-    "4" "Partitioning Options"
-    "5" "Format & Mount"
-    "6" "Country Selector (mirrors)"
-    "7" "Auto-detect CPU/GPU Packages"
-    "8" "Pacstrap + zram Setup"
-    "9" "fstab + Locale Selection"
-    "10" "Hostname + User Creation"
-    "11" "Boot Config + mkinitcpio"
-    "12" "Chroot + Services + Upgrade"
-    "13" "Bootloader (loader.conf)"
-    "14" "Fetch Post-Install Script"
-    "15" "Review & Reboot"
+PHASE_NAMES=(
+    "Prerequisites (network, UEFI)"
+    "Select Main Disk"
+    "LUKS Encryption"
+    "Partitioning"
+    "Format & Mount"
+    "Mirrors (country)"
+    "Pacstrap + zram"
+    "fstab"
+    "Locale / Timezone"
+    "Hostname + User"
+    "Initramfs + Kernel cmdline"
+    "Chroot: services + upgrade + boot"
+    "Bootloader timeout"
+    "Fetch Post-Install Script"
+    "Review & Reboot"
 )
+PHASE_FUNCS=(
+    phase_prereqs phase_disk_select phase_luks_toggle phase_partition phase_format_mount
+    phase_mirrors phase_pacstrap phase_fstab phase_locale phase_hostname_user
+    phase_boot_config phase_chroot phase_loader_conf phase_fetch_postinstall phase_review_reboot
+)
+N_PHASES=${#PHASE_FUNCS[@]}
+DONE=()
+for ((i = 0; i < N_PHASES; i++)); do DONE[i]=0; done
 
-# Run phases in sequence, allowing user to skip or stop
-for phase_num in "${!PHASES[@]}"; do
-    case "${PHASES[$phase_num]}" in
-        *"Prerequisites"*)       phase_prereqs ;;
-        *"Select Main Disk"*)    phase_disk_select || break ;;
-        *"LUKS"*)                phase_luks_toggle ;;
-        *"Partitioning Options"*) phase_partition_options || break; phase_execute_partitioning ;;
-        *"Format"*)              phase_format_mount ;;
-        *"Country Selector"*)    phase_country_select || break; phase_execute_reflector ;;
-        *"Auto-detect"*|"Package") phase_auto_detect_packages ;;
-        *"Pacstrap"*|"zram"*)   phase_pacstrap_zram ;;
-        *"fstab"*|"Locale"*)    phase_fstab_locale || break; phase_locale_select || break ;;
-        *"Hostname"*|"User"*)   phase_hostname_user || break; phase_execute_hostname_user ;;
-        *"Boot Config"*|"mkinitcpio"*) phase_boot_config; phase_mkinitcpio ;;
-        *"Chroot"*)             phase_chroot || break ;;
-        *"Bootloader"*)         phase_loader_conf ;;
-        *"Post-Install"*|"Fetch Post"*)   phase_fetch_postinstall ;;
-        *"Review"*)             phase_review_reboot && break ;;
-    esac
-done
+# State defaults
+MAINDISK=""
+USE_LUKS=0
+LUKS_PASS=""
+PART_SIZE=""
+REFLECTOR_COUNTRY="$DEFAULT_COUNTRY"
+PRIMARY_LOCALE="en_AU.UTF-8"
+TIMEZONE="$DEFAULT_TIMEZONE"
+HOST_NAME="$DEFAULT_HOSTNAME"
+USER_NAME=""
+BOOT_TIMEOUT="5"
+SECRET=""
 
-# Final sync and reboot
-echo ""
-echo "=== Installation complete ==="
-sync
+# Mark every phase after $1 as not done (their results are stale/destroyed)
+invalidate_after() {
+    local j
+    for ((j = $1 + 1; j < N_PHASES; j++)); do DONE[j]=0; done
+}
 
-action=$(cat "$TMP_DIR/action" 2>/dev/null || echo "")
-if [ "$action" = "reboot" ]; then
-    info_box "Rebooting" "Installation complete. System will now reboot."
-    sleep 3
-fi
+first_incomplete() {
+    local j
+    for ((j = 0; j < N_PHASES; j++)); do
+        [ "${DONE[j]}" -eq 1 ] || { echo "$j"; return; }
+    done
+    echo $((N_PHASES - 1))
+}
 
+# Run phases starting at index $1. Stops at the first Back/failure (returns 1),
+# or when the next phase is already completed (returns 0, back to the menu).
+run_from() {
+    local i=$1
+    while [ "$i" -lt "$N_PHASES" ]; do
+        log_file "== ${PHASE_NAMES[i]} =="
+        "${PHASE_FUNCS[i]}" || return 1
+        DONE[i]=1
+        # Changing disk/LUKS choice makes later disk work stale
+        { [ "$i" -eq 1 ] || [ "$i" -eq 2 ]; } && invalidate_after "$i"
+        i=$((i + 1))
+        [ "$i" -lt "$N_PHASES" ] && [ "${DONE[i]}" -eq 1 ] && return 0
+    done
+    return 0
+}
+
+phase_menu() {
+    local first items=() i mark sel
+    while true; do
+        first=$(first_incomplete)
+        items=()
+        for ((i = 0; i < N_PHASES; i++)); do
+            if   [ "${DONE[i]}" -eq 1 ]; then mark="[x]"
+            elif [ "$i" -eq "$first" ];  then mark="[>]"
+            else                              mark="[ ]"
+            fi
+            items+=("$((i + 1))" "$mark ${PHASE_NAMES[i]}")
+        done
+
+        sel=$(menu "Installation Phases" \
+            "[x] done   [>] next   Pick a phase to run or redo." \
+            "$((first + 1))" "${items[@]}") || {
+            yesno "Exit" "Exit the installer?\n\nNothing further will be changed." && return 0
+            continue
+        }
+
+        i=$((sel - 1))
+        if [ "$i" -gt "$first" ]; then
+            msg "Locked" "Complete '${PHASE_NAMES[first]}' (and earlier phases) first."
+            continue
+        fi
+        run_from "$i"
+    done
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+: > "$LOG_FILE"
+log_file "Installer started"
+
+run_from 0      # walk through the phases in order; Back/failure drops to the menu
+phase_menu
+
+echo "Installer exited."
 exit 0
