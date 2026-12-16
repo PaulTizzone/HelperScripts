@@ -43,19 +43,6 @@ info_box() {
     dialog --title "$title" --msgbox "$content" 14 70
 }
 
-script_timestamp_info() {
-    # Display this script's own modification timestamp for version validation
-    local mod_time mtime_raw
-    mtime_raw=$(stat -c '%Y' "$0" 2>/dev/null || stat -f '%m' "$0" 2>/dev/null)
-    if [ -n "$mtime_raw" ]; then
-        mod_time=$(date -d "@$mtime_raw" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null \
-                 || date -r "$mtime_raw" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null)
-    else
-        mod_time="unknown"
-    fi
-    info_box "Script Version Timestamp" "This is the last modification time for this installer script:\n\n  $mod_time\n\nEnsure you are running the latest version from the repository."
-}
-
 confirm_box() {
     # Returns 0 if yes, 1 if no
     dialog --yesno "$1" 8 60
@@ -685,9 +672,6 @@ phase_review_reboot() {
 # ── Main Execution Flow ─────────────────────────────────────────────────────
 
 echo "=== Arch Linux Installer (dialog TUI) ==="
-
-# Display script modification timestamp for version validation
-script_timestamp_info
 
 # Initialise default values
 USE_LUKS=0
