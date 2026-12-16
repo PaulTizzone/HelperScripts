@@ -66,16 +66,6 @@ exit_on_error() {
     exit 1
 }
 
-# ── Phase 1: Install dialog (early, before any GUI) ──────────────────────────
-
-phase_install_dialog() {
-    if [ -z "$DIALOG" ]; then
-        info_box "Info" "Installing dialog...\nPlease wait..."
-        pacman --noconfirm -S dialog
-        DIALOG=$(command -v dialog)
-    fi
-}
-
 # ── Phase 1.5: Unattended mode (skip all dialogs when -u/--unattended) ──────
 
 phase_unattended_check() {
@@ -84,17 +74,7 @@ phase_unattended_check() {
     fi
 }
 
-# ── Phase 1: Install dialog (early, before any GUI) ──────────────────────────
-
-phase_install_dialog() {
-    if [ -z "$DIALOG" ]; then
-        info_box "Info" "Installing dialog...\nPlease wait..."
-        pacman --noconfirm -S dialog
-        DIALOG=$(command -v dialog)
-    fi
-}
-
-# ── Phase 2: Prerequisites ───────────────────────────────────────────────────
+# ── Phase 1: Prerequisites ───────────────────────────────────────────────────
 
 phase_prereqs() {
     # UEFI check
@@ -684,34 +664,27 @@ USERNAME=""
 
 # Build menu items
 PHASES=(
-    "1" "Install dialog (if not present)"
-    "2" "Prerequisites (network, UEFI)"
-    "3" "Select Main Disk"
-    "4" "LUKS Encryption Toggle"
-    "5" "Partitioning Options"
-    "6" "Format & Mount"
-    "7" "Country Selector (mirrors)"
-    "8" "Auto-detect CPU/GPU Packages"
-    "9" "Pacstrap + zram Setup"
-    "10" "fstab + Locale Selection"
-    "11" "Hostname + User Creation"
-    "12" "Boot Config + mkinitcpio"
-    "13" "Chroot + Services + Upgrade"
-    "14" "Bootloader (loader.conf)"
-    "15" "Fetch Post-Install Script"
-    "16" "Review & Reboot"
+    "1" "Prerequisites (network, UEFI)"
+    "2" "Select Main Disk"
+    "3" "LUKS Encryption Toggle"
+    "4" "Partitioning Options"
+    "5" "Format & Mount"
+    "6" "Country Selector (mirrors)"
+    "7" "Auto-detect CPU/GPU Packages"
+    "8" "Pacstrap + zram Setup"
+    "9" "fstab + Locale Selection"
+    "10" "Hostname + User Creation"
+    "11" "Boot Config + mkinitcpio"
+    "12" "Chroot + Services + Upgrade"
+    "13" "Bootloader (loader.conf)"
+    "14" "Fetch Post-Install Script"
+    "15" "Review & Reboot"
 )
 
 # Run phases in sequence, allowing user to skip or stop
 for phase_num in "${!PHASES[@]}"; do
-    # Every 3 steps, show progress summary
-    if [ $((phase_num % 3)) -eq 0 ]; then
-        info_box "Progress" "Phase: ${PHASES[phase_num+1]:-?}" 2>/dev/null || true
-    fi
-
     case "${PHASES[$phase_num]}" in
         *"Prerequisites"*)       phase_prereqs ;;
-        *"Install dialog"*)      phase_install_dialog ;;
         *"Select Main Disk"*)    phase_disk_select || break ;;
         *"LUKS"*)                phase_luks_toggle ;;
         *"Partitioning Options"*) phase_partition_options || break; phase_execute_partitioning ;;
