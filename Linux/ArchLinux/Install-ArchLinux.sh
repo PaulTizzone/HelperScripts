@@ -467,14 +467,15 @@ phase_hostname_user() {
         [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] && break
         msg "Invalid hostname" "Use letters, digits and hyphens only."
     done
+    ask_secret "Root Password" "the root password" || return 1
+    local root_pass="$SECRET"
+
     while true; do
         user=$(input "Username" "Primary username (lowercase, no spaces):" "$USER_NAME") || return 1
         [[ "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && [ "$user" != "root" ] && break
         msg "Invalid username" "Start with a lowercase letter or _, then lowercase letters, digits, - or _."
     done
 
-    ask_secret "Root Password" "the root password" || return 1
-    local root_pass="$SECRET"
     ask_secret "User Password" "the password for '$user'" || return 1
     local user_pass="$SECRET"
 

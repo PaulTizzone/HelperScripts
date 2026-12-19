@@ -29,7 +29,7 @@ SBCTL_DIR="/var/lib/sbctl/keys"
 CMDLINE_FILE="/etc/cmdline.d/root.conf"
 
 PHASES=(
-    "1" "Secure Boot (sbctl keys, signing, enrolment)"
+    "1" "Secure Boot (sbctl keys, signing, enrolment, verify)"
     "2" "LUKS + TPM2 auto-unlock"
     "3" "KDE Plasma desktop"
     "4" "AUR helper (paru / yay)"
@@ -221,6 +221,85 @@ sbctl_owns_pk() {
     sbctl status 2>&1 | grep -i 'installed' | grep -q '✓'
 }
 
+# Persistent state so the flow survives the reboot (and the installer's login
+# hook re-launching this script):
+#   new            nothing done yet
+#   pending_verify keys enrolled, waiting for the post-reboot check
+#   skipped        user chose to skip Secure Boot (never auto-prompt again)
+#   done           verified: installed, Setup Mode disabled, Secure Boot enabled
+SB_STATE_FILE="/root/.postinstall_secureboot"
+sb_state()     { cat "$SB_STATE_FILE" 2>/dev/null || echo new; }
+sb_set_state() { echo "$1" > "$SB_STATE_FILE"; }
+
+# Prints every EFI binary sbctl reports as unsigned (one per line).
+sb_unsigned() {
+    sbctl verify 2>&1 | sed -n 's/^.*✗ \(\/[^ ]*\) is not signed.*/\1/p'
+}
+
+# Reinstall the installed kernel package(s) so the pacman hooks regenerate the
+# UKIs and sbctl re-signs them, proving automatic signing works.
+sb_reinstall_kernels() {
+    local kernels=() k
+    for k in linux linux-lts linux-zen linux-hardened; do
+        pacman -Q "$k" &>/dev/null && kernels+=("$k")
+    done
+    [ ${#kernels[@]} -gt 0 ] || { msg "Kernel" "No standard kernel package found to reinstall; skipping the automatic-signing test."; return 0; }
+    sync_system || return 1
+    run_logged "Reinstalling ${kernels[*]} (tests automatic signing)" pacman -S --noconfirm "${kernels[@]}"
+}
+
+# menu offering: reboot into firmware setup / skip / back. Returns after acting.
+sb_firmware_prompt() {
+    local text="$1" choice
+    choice=$(menu "Secure Boot" "$text" "reboot" \
+        "reboot" "Reboot into UEFI firmware setup now" \
+        "skip"   "Skip Secure Boot setup (will not ask again)" \
+        "back"   "Back (decide later)") || return 0
+    case "$choice" in
+        reboot) sb_set_state new; reboot_and_exit systemctl reboot --firmware-setup ;;
+        skip)   sb_set_state skipped; msg "Secure Boot" "Skipped. Re-run phase 1 any time to set it up." ;;
+    esac
+}
+
+# First-time setup: create keys, enrol, sign, test auto-signing, verify, reboot.
+sb_setup() {
+    if [ ! -f "$SBCTL_DIR/db/db.key" ]; then
+        run_logged "Creating Secure Boot keys" sbctl create-keys \
+            || { fail "sbctl create-keys failed. See $LOG_FILE."; return 1; }
+    fi
+
+    run_logged "Enrolling Secure Boot keys (with Microsoft keys)" sbctl enroll-keys -m \
+        || { fail "sbctl enroll-keys failed. See $LOG_FILE.\n\nIf the firmware reports the keys are immutable, check 'sbctl status' and retry."; return 1; }
+    log_file "keys enrolled"
+
+    sb_sign_all || { fail "Some files could not be signed. See $LOG_FILE.\n\nNot rebooting: unsigned binaries would not boot under Secure Boot."; return 1; }
+
+    # Reinstall the kernel: the sbctl pacman hook must sign the new UKI by itself.
+    local before
+    before=$(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0)
+    sb_reinstall_kernels || { fail "Kernel reinstall failed. See $LOG_FILE."; return 1; }
+    if tail -c +"$((before + 1))" "$LOG_FILE" 2>/dev/null | grep -qiE 'sbctl|signing|signed'; then
+        log_file "sbctl signing seen during kernel reinstall"
+    else
+        log_file "WARNING: no sbctl signing output seen during kernel reinstall"
+    fi
+    sb_sign_all   # belt and braces: catches anything the hook missed
+
+    local unsigned
+    unsigned=$(sb_unsigned)
+    show_text "sbctl verify" "$(sbctl verify 2>&1)"
+    if [ -n "$unsigned" ]; then
+        fail "These files are still unsigned:\n\n$unsigned\n\nNot rebooting: they would not boot under Secure Boot."
+        return 1
+    fi
+
+    sb_set_state pending_verify
+    if yesno "Reboot Required" "Keys are enrolled, automatic signing works and every EFI binary is signed.\n\nA reboot is needed to activate Secure Boot. This script will re-launch after the reboot and verify:\n\n  Installed: sbctl is installed\n  Setup Mode: disabled\n  Secure Boot: enabled\n\nReboot now?"; then
+        reboot_and_exit systemctl reboot
+    fi
+    msg "Secure Boot" "Reboot when ready, then re-run this script to verify Secure Boot is active."
+}
+
 phase_secureboot() {
     if [ ! -d /sys/firmware/efi ]; then
         msg "Secure Boot" "This system was not booted in UEFI mode. Secure Boot setup is not possible."
@@ -228,45 +307,71 @@ phase_secureboot() {
     fi
     command -v sbctl &>/dev/null || pac sbctl || return 1
 
-    local sb setup have_keys=0
+    local state sb setup owns=0 choice
+    state=$(sb_state)
     sb=$(efi_flag SecureBoot)
     setup=$(efi_flag SetupMode)
-    [ -f "$SBCTL_DIR/db/db.key" ] && have_keys=1
+    sbctl_owns_pk && owns=1
 
-    yesno "Secure Boot" "Current state:\n\n  Secure Boot enabled:  $(flag_text "$sb")\n  Firmware Setup Mode:  $(flag_text "$setup")\n  sbctl keys created:   $([ "$have_keys" -eq 1 ] && echo Yes || echo No)\n\nThis phase will:\n  1. Create sbctl keys (if missing)\n  2. Sign the bootloader and the Unified Kernel Images\n  3. Enrol the keys (with Microsoft keys, needed by many GPUs) if the\n     firmware is in Setup Mode\n\nProceed?" || return 0
-
-    if [ "$have_keys" -eq 0 ]; then
-        run_logged "Creating Secure Boot keys" sbctl create-keys \
-            || { fail "sbctl create-keys failed. See $LOG_FILE."; return 1; }
-    fi
-
-    sb_sign_all || msg "Signing" "Some files could not be signed. Check $LOG_FILE.\n\nThe next step may leave the system unbootable under Secure Boot unless this is resolved."
-
-    if [ "$setup" = "1" ]; then
-        if run_logged "Enrolling Secure Boot keys" sbctl enroll-keys -m; then
-            log_file "keys enrolled"
-            if [ "$sb" != "1" ]; then
-                # Firmware (e.g. OVMF) turns Secure Boot on by itself after a PK is
-                # enrolled and the machine restarts, so a normal reboot is enough.
-                if yesno "Keys Enrolled" "Keys are enrolled and everything is signed.\n\nA normal reboot is needed to activate Secure Boot. Re-run this script afterwards to verify.\n\nReboot now?"; then
-                    reboot_and_exit systemctl reboot
-                fi
-                msg "Secure Boot" "Reboot when ready, then re-run this script to verify Secure Boot is active."
-            fi
-        else
-            fail "sbctl enroll-keys failed. See $LOG_FILE.\n\nIf the firmware reports the keys are immutable or Microsoft keys are required, check 'sbctl status' and retry."
-            return 1
-        fi
-    elif [ "$sb" = "1" ]; then
+    # ── Success: installed, Setup Mode disabled, Secure Boot enabled ──
+    if [ "$sb" = "1" ] && [ "$setup" = "0" ] && [ "$owns" -eq 1 ]; then
+        sb_set_state done
+        sb_sign_all   # idempotent; catches anything added since
+        show_text "sbctl status" "$(sbctl status 2>&1)"
         show_text "sbctl verify" "$(sbctl verify 2>&1)"
-        msg "Secure Boot" "Secure Boot is enabled and boot binaries have been signed.\n\nThe sbctl pacman hook keeps future kernel and bootloader updates signed automatically."
-    elif sbctl_owns_pk; then
-        msg "Secure Boot" "Our keys are enrolled (sbctl is the Platform Key owner) but Secure Boot is not active yet.\n\nIf you have not rebooted since enrolling, reboot normally. If Secure Boot is still off afterwards, enable it in the firmware setup."
-    else
-        if yesno "Firmware Not In Setup Mode" "The firmware is in User Mode, Secure Boot is off, and the sbctl keys are not the enrolled ones, so keys cannot be enrolled from here.\n\nIn the firmware, clear/erase the Platform Key (or choose 'Reset to Setup Mode'), boot back in and re-run this phase.\n\nReboot to firmware setup now?"; then
-            reboot_and_exit systemctl reboot --firmware-setup
-        fi
+        msg "Secure Boot" "SUCCESS: Secure Boot is enabled and boot binaries are signed.\n\n  Installed:   sbctl is installed\n  Setup Mode:  disabled\n  Secure Boot: enabled\n\nThe sbctl pacman hook keeps future kernel and bootloader updates signed automatically."
+        return 0
     fi
+
+    # ── We enrolled keys and rebooted, but the result is not what we expected ──
+    if [ "$state" = "pending_verify" ]; then
+        show_text "sbctl status" "$(sbctl status 2>&1)"
+        choice=$(menu "Secure Boot: FAILED" "Secure Boot did not end up as expected after the reboot.\n\nExpected:\n  Installed:   sbctl is installed\n  Setup Mode:  disabled\n  Secure Boot: enabled\n\nFound: Secure Boot=$(flag_text "$sb"), Setup Mode=$(flag_text "$setup"), sbctl keys enrolled=$([ "$owns" -eq 1 ] && echo Yes || echo No)\n\nIf the firmware has Secure Boot switched off, enable it in firmware setup." "retry" \
+            "retry" "Run the Secure Boot checks / setup again" \
+            "skip"  "Skip Secure Boot setup (will not ask again)" \
+            "back"  "Back (ask again next time)") || return 0
+        case "$choice" in
+            skip) sb_set_state skipped; msg "Secure Boot" "Skipped. Re-run phase 1 any time to set it up."; return 0 ;;
+            back) return 0 ;;
+        esac
+        sb_set_state new
+        state=new
+        if [ "$owns" -eq 1 ] && [ "$setup" = "0" ]; then
+            sb_firmware_prompt "Our sbctl keys are enrolled but Secure Boot is still disabled.\n\nEnable Secure Boot in the firmware setup."
+            return 0
+        fi
+    elif [ "$state" = "skipped" ]; then
+        yesno "Secure Boot" "Secure Boot setup was skipped earlier.\n\nSet it up now?" || return 0
+        sb_set_state new
+    fi
+
+    # ── Setup Mode enabled: first-time setup ──
+    if [ "$setup" = "1" ]; then
+        choice=$(menu "Secure Boot Setup" "Current state:\n\n  sbctl installed (keys enrolled): $([ "$owns" -eq 1 ] && echo Yes || echo No)\n  Firmware Setup Mode:             Enabled\n  Secure Boot:                     $(flag_text "$sb")\n\nThis will:\n  1. sbctl create-keys + sbctl enroll-keys -m (Microsoft keys kept)\n  2. Sign every unsigned EFI binary from sbctl verify\n  3. Reinstall the kernel to confirm automatic signing works\n  4. Verify signatures, then reboot and re-check automatically" "setup" \
+            "setup" "Set up Secure Boot now" \
+            "skip"  "Skip Secure Boot setup (will not ask again)" \
+            "back"  "Back (decide later)") || return 0
+        case "$choice" in
+            setup) sb_setup ;;
+            skip)  sb_set_state skipped; msg "Secure Boot" "Skipped. Re-run phase 1 any time to set it up." ;;
+        esac
+        return 0
+    fi
+
+    # ── Setup Mode is not enabled ──
+    if [ "$owns" -eq 1 ]; then
+        sb_firmware_prompt "Our sbctl keys are enrolled but Secure Boot is not enabled.\n\nEnable Secure Boot in the firmware setup."
+    else
+        sb_firmware_prompt "The firmware is not in Setup Mode, so keys cannot be enrolled yet.\n\nIn the firmware setup, clear/erase the Platform Key (often 'Erase all Secure Boot keys' or 'Reset to Setup Mode'), save, and boot back in.\n\nThis script re-launches automatically after the reboot."
+    fi
+}
+
+# Runs once when the script starts (menu mode): offer Secure Boot first unless
+# it is already verified or the user skipped it.
+sb_autorun() {
+    [ -d /sys/firmware/efi ] || return 0
+    case "$(sb_state)" in done|skipped) return 0 ;; esac
+    phase_secureboot
 }
 
 # ============================================================================
@@ -736,7 +841,7 @@ case "${1:-}" in
         [ -n "${2:-}" ] || { usage >&2; exit 1; }
         run_phase "$2"; clear ;;
     --all|-a) run_all; clear ;;
-    "")       main_menu ;;
+    "")       sb_autorun; main_menu ;;
     *)        echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
 esac
 exit 0
