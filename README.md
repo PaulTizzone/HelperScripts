@@ -10,7 +10,7 @@
 <a id="ai-disclaimer"></a>
 
 > [!IMPORTANT]
-> **AI Disclaimer.** The scripts in this collection (repository) were human-written (mostly by myself) and AI-refactored/optimised. Some AI tools — namely Qwen and Claude — were used for script enhancements and optimisations. All the original code and logic was human-written for sysadmin use and re-factored by AI for public and widespread ease-of-use.
+> **AI Disclaimer.** The scripts in this collection (repository) were human-written (mostly by myself) and AI-refactored/optimised. Some AI tools — namely Claude — were used for script enhancements and optimisations. All the original code and logic was human-written for sysadmin use and re-factored by AI for public and widespread ease-of-use.
 
 ## Documentation
 
