@@ -216,20 +216,37 @@ sb_sign_all() {
         exit $rc' _ "${files[@]}"
 }
 
+# sbctl_line LABEL — the value part of "LABEL: ..." from plain 'sbctl status'
+# (colour codes stripped; tick/cross glyphs left in, they are ignored).
+sbctl_line() {
+    sbctl status 2>/dev/null \
+        | sed 's/\x1b\[[0-9;]*m//g' \
+        | sed -n "s/^[[:space:]]*$1:[[:space:]]*//p" | head -1
+}
+
 # sbctl_field installed|setup_mode|secure_boot — prints 1, 0 or "unknown",
-# read from 'sbctl status --json'. Falls back to the raw EFI variables.
+# parsed from the text of 'sbctl status'. Only these three lines are checked:
+#   Installed:   must contain "sbctl is installed"
+#   Setup Mode:  "Enabled" / "Disabled"
+#   Secure Boot: "Enabled" / "Disabled"
+# Owner GUID (unique per system) and Vendor Keys (any or none) are ignored.
 sbctl_field() {
-    local v
-    v=$(sbctl status --json 2>/dev/null | tr -d ' \t\n' | sed -n "s/.*\"$1\":\(true\|false\).*/\1/p")
-    case "$v" in
-        true)  echo 1 ;;
-        false) echo 0 ;;
-        *)
-            case "$1" in
-                setup_mode)  efi_flag SetupMode ;;
-                secure_boot) efi_flag SecureBoot ;;
-                *)           echo unknown ;;
-            esac ;;
+    local line
+    case "$1" in
+        installed)
+            line=$(sbctl_line "Installed")
+            if   [[ "$line" == *"sbctl is installed"* ]];     then echo 1
+            elif [[ "$line" == *"sbctl is not installed"* ]]; then echo 0
+            else echo unknown; fi
+            ;;
+        setup_mode|secure_boot)
+            if [ "$1" = setup_mode ]; then line=$(sbctl_line "Setup Mode")
+            else                           line=$(sbctl_line "Secure Boot"); fi
+            if   [[ "$line" == *Disabled* ]]; then echo 0
+            elif [[ "$line" == *Enabled* ]];  then echo 1
+            else echo unknown; fi
+            ;;
+        *) echo unknown ;;
     esac
 }
 
