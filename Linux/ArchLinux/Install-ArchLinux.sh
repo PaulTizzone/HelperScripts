@@ -85,6 +85,20 @@ quiet() { "$@" >>"$LOG_FILE" 2>&1; }
 
 log_file() { echo "[$(date '+%F %T')] $*" >> "$LOG_FILE"; }
 
+# mount_logged mount-args... — mount with errors logged. Waits for udev first and
+# retries a few times: right after partitioning/formatting, udev may still be
+# re-creating the device nodes, which makes the first mount attempt fail.
+mount_logged() {
+    local try
+    for try in 1 2 3 4 5; do
+        quiet udevadm settle
+        mount "$@" >>"$LOG_FILE" 2>&1 && return 0
+        log_file "mount $* failed (attempt $try), retrying"
+        sleep 1
+    done
+    return 1
+}
+
 # fail MSG — show an error and log it. Caller then does 'return 1' (goes back to menu).
 fail() {
     log_file "ERROR: $1"
@@ -288,25 +302,25 @@ phase_format_mount() {
     dev=$(mount_dev)
     if [ "$FS_TYPE" = "ext4" ]; then
         quiet mkfs.ext4 -F -L LINUX "$dev" || { fail "Failed to format the ext4 partition."; return 1; }
-        mount -o "$EXT4_OPTS" "$dev" /mnt || { fail "Could not mount $dev."; return 1; }
+        mount_logged -o "$EXT4_OPTS" "$dev" /mnt || { fail "Could not mount $dev.\n\nSee $LOG_FILE for details."; return 1; }
         mkdir -p /mnt/efi
     else
         quiet mkfs.btrfs -f -L LINUX "$dev" || { fail "Failed to format the btrfs partition."; return 1; }
 
-        mount "$dev" /mnt >>"$LOG_FILE" 2>&1 || { fail "Could not mount $dev."; return 1; }
+        mount_logged "$dev" /mnt || { fail "Could not mount $dev.\n\nSee $LOG_FILE for details."; return 1; }
         local sv
         for sv in @ @home @log @cache; do
             btrfs subvolume create "/mnt/$sv" >>"$LOG_FILE" 2>&1 || { fail "Failed to create subvolume $sv."; return 1; }
         done
-        umount /mnt
+        quiet umount /mnt || { fail "Could not unmount /mnt after creating subvolumes."; return 1; }
 
-        mount -o "$BTRFS_OPTS,subvol=@" "$dev" /mnt || { fail "Failed to mount subvolume @."; return 1; }
+        mount_logged -o "$BTRFS_OPTS,subvol=@" "$dev" /mnt || { fail "Failed to mount subvolume @."; return 1; }
         mkdir -p /mnt/efi /mnt/home /mnt/var/log /mnt/var/cache
-        mount -o "$BTRFS_OPTS,subvol=@home"  "$dev" /mnt/home      || { fail "Failed to mount @home.";  return 1; }
-        mount -o "$BTRFS_OPTS,subvol=@log"   "$dev" /mnt/var/log   || { fail "Failed to mount @log.";   return 1; }
-        mount -o "$BTRFS_OPTS,subvol=@cache" "$dev" /mnt/var/cache || { fail "Failed to mount @cache."; return 1; }
+        mount_logged -o "$BTRFS_OPTS,subvol=@home"  "$dev" /mnt/home      || { fail "Failed to mount @home.";  return 1; }
+        mount_logged -o "$BTRFS_OPTS,subvol=@log"   "$dev" /mnt/var/log   || { fail "Failed to mount @log.";   return 1; }
+        mount_logged -o "$BTRFS_OPTS,subvol=@cache" "$dev" /mnt/var/cache || { fail "Failed to mount @cache."; return 1; }
     fi
-    mount -o fmask=0077,dmask=0077 "$(efi_part)" /mnt/efi      || { fail "Failed to mount the EFI partition."; return 1; }
+    mount_logged -o fmask=0077,dmask=0077 "$(efi_part)" /mnt/efi || { fail "Failed to mount the EFI partition.\n\nSee $LOG_FILE for details."; return 1; }
 
     show_text "Filesystem Layout" "$(lsblk -f "/dev/$MAINDISK")"
 }
