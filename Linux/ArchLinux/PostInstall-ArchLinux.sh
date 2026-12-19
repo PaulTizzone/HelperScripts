@@ -445,9 +445,9 @@ phase_luks_tpm() {
     pac tpm2-tss tpm2-tools || return 1
 
     local pcrs
-    pcrs=$(menu "TPM PCRs" "Which measurements should the TPM key be bound to?" "7" \
-        "7"   "Secure Boot state (recommended; survives kernel and firmware updates)" \
-        "0+7" "Firmware code + Secure Boot state (stricter; re-enrol after firmware updates)") || return 0
+    pcrs=$(menu "TPM PCRs" "Which measurements should the TPM key be bound to?" "0+7" \
+        "0+7" "Firmware code + Secure Boot state (default; stricter, re-enrol after firmware updates)" \
+        "7"   "Secure Boot state only (survives kernel and firmware updates)") || return 0
 
     local wipe=()
     if systemd-cryptenroll "$dev" 2>/dev/null | grep -qi tpm2; then
@@ -582,35 +582,19 @@ phase_zsh() {
     local pkgs=(zsh git)
     has fzf && pkgs+=(fzf)
     has powerlevel10k && pkgs+=(ttf-meslo-nerd)
-    pac "${pkgs[@]}" || return 1
 
     local omz="$TARGET_HOME/.oh-my-zsh"
     local custom="$omz/custom"
     local zshrc="$TARGET_HOME/.zshrc"
 
-    if [ ! -d "$omz" ]; then
-        run_logged "Installing Oh My Zsh" as_user git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git "$omz" \
-            || { fail "Cloning Oh My Zsh failed. See $LOG_FILE."; return 1; }
-    fi
-    if [ ! -f "$zshrc" ]; then
-        as_user cp "$omz/templates/zshrc.zsh-template" "$zshrc" \
-            || { fail "Could not create $zshrc."; return 1; }
-    fi
-
-    local clone_cmds=()
-    has zsh-autosuggestions && [ ! -d "$custom/plugins/zsh-autosuggestions" ] && \
-        clone_cmds+=("https://github.com/zsh-users/zsh-autosuggestions.git|$custom/plugins/zsh-autosuggestions")
-    has zsh-syntax-highlighting && [ ! -d "$custom/plugins/zsh-syntax-highlighting" ] && \
-        clone_cmds+=("https://github.com/zsh-users/zsh-syntax-highlighting.git|$custom/plugins/zsh-syntax-highlighting")
-    has powerlevel10k && [ ! -d "$custom/themes/powerlevel10k" ] && \
-        clone_cmds+=("https://github.com/romkatv/powerlevel10k.git|$custom/themes/powerlevel10k")
-
-    local entry
-    for entry in "${clone_cmds[@]:-}"; do
-        [ -n "$entry" ] || continue
-        run_logged "Cloning ${entry%%|*}" as_user git clone --depth=1 "${entry%%|*}" "${entry##*|}" \
-            || { fail "Clone failed: ${entry%%|*}"; return 1; }
-    done
+    # Everything to clone: "name|url|destination"
+    local clones=("Oh My Zsh|https://github.com/ohmyzsh/ohmyzsh.git|$omz")
+    has zsh-autosuggestions && \
+        clones+=("zsh-autosuggestions|https://github.com/zsh-users/zsh-autosuggestions.git|$custom/plugins/zsh-autosuggestions")
+    has zsh-syntax-highlighting && \
+        clones+=("zsh-syntax-highlighting|https://github.com/zsh-users/zsh-syntax-highlighting.git|$custom/plugins/zsh-syntax-highlighting")
+    has powerlevel10k && \
+        clones+=("powerlevel10k|https://github.com/romkatv/powerlevel10k.git|$custom/themes/powerlevel10k")
 
     # Build the plugin list ('plugins=(...)' is what Oh My Zsh actually reads).
     # zsh-syntax-highlighting must come last.
@@ -622,23 +606,79 @@ phase_zsh() {
         esac
     done
     has zsh-syntax-highlighting && plugins+=(zsh-syntax-highlighting)
+    local theme="default"
+    has powerlevel10k && theme="powerlevel10k"
 
-    if grep -q '^plugins=' "$zshrc"; then
-        as_user sed -i "s|^plugins=.*|plugins=(${plugins[*]})|" "$zshrc"
-    else
-        echo "plugins=(${plugins[*]})" | as_user tee -a "$zshrc" >/dev/null
-    fi
-    if has powerlevel10k; then
-        as_user sed -i 's|^ZSH_THEME=.*|ZSH_THEME="powerlevel10k/powerlevel10k"|' "$zshrc"
-    fi
+    # All steps run inside ONE progress window, ending with a status summary.
+    zsh_install_all() {
+        local entry name url dest zsh_path status=()
+        echo "==> Cloning into:"
+        for entry in "${clones[@]}"; do
+            IFS='|' read -r name url dest <<< "$entry"
+            printf '      %-24s -> %s\n' "$name" "$dest"
+        done
+        echo
 
-    local zsh_path
-    zsh_path=$(command -v zsh)
-    grep -qxF "$zsh_path" /etc/shells || echo "$zsh_path" >> /etc/shells
-    chsh -s "$zsh_path" "$TARGET_USER" >>"$LOG_FILE" 2>&1 \
-        || msg "Default Shell" "Could not change the default shell for $TARGET_USER. Run: chsh -s $zsh_path"
+        if [ "$SYSTEM_SYNCED" -ne 1 ]; then
+            echo "==> Updating system"
+            pacman -Syu --noconfirm || { echo; echo "FAILED: system update. See $LOG_FILE."; return 1; }
+        fi
+        echo "==> Installing packages: ${pkgs[*]}"
+        pacman -S --needed --noconfirm "${pkgs[@]}" \
+            || { echo; echo "FAILED: package install. See $LOG_FILE."; return 1; }
+        status+=("$(printf '%-24s %s' "Packages:" "${pkgs[*]} installed")")
 
-    msg "zsh" "zsh and Oh My Zsh are set up for '$TARGET_USER'.\n\n  Plugins: ${plugins[*]}\n  Theme:   $(has powerlevel10k && echo powerlevel10k || echo default)\n\nThe new shell takes effect at the next login."
+        for entry in "${clones[@]}"; do
+            IFS='|' read -r name url dest <<< "$entry"
+            if [ -d "$dest" ]; then
+                status+=("$(printf '%-24s already present' "$name")")
+                continue
+            fi
+            echo "==> Cloning $name into $dest"
+            if as_user git clone --depth=1 "$url" "$dest"; then
+                status+=("$(printf '%-24s cloned' "$name")")
+            else
+                echo; echo "FAILED: cloning $name. See $LOG_FILE."; return 1
+            fi
+        done
+
+        if [ ! -f "$zshrc" ]; then
+            as_user cp "$omz/templates/zshrc.zsh-template" "$zshrc" \
+                || { echo "FAILED: could not create $zshrc."; return 1; }
+        fi
+        if grep -q '^plugins=' "$zshrc"; then
+            as_user sed -i "s|^plugins=.*|plugins=(${plugins[*]})|" "$zshrc"
+        else
+            echo "plugins=(${plugins[*]})" | as_user tee -a "$zshrc" >/dev/null
+        fi
+        if [ "$theme" = "powerlevel10k" ]; then
+            as_user sed -i 's|^ZSH_THEME=.*|ZSH_THEME="powerlevel10k/powerlevel10k"|' "$zshrc"
+        fi
+
+        zsh_path=$(command -v zsh)
+        grep -qxF "$zsh_path" /etc/shells || echo "$zsh_path" >> /etc/shells
+        if chsh -s "$zsh_path" "$TARGET_USER"; then
+            status+=("$(printf '%-24s %s' "Default shell:" "$zsh_path")")
+        else
+            status+=("$(printf '%-24s %s' "Default shell:" "NOT changed (run: chsh -s $zsh_path)")")
+        fi
+
+        echo
+        echo "============================================================"
+        echo " zsh + Oh My Zsh set up for '$TARGET_USER'"
+        echo "============================================================"
+        printf '  %s\n' "${status[@]}"
+        printf '  %-24s %s\n' "Plugins:" "${plugins[*]}"
+        printf '  %-24s %s\n' "Theme:" "$theme"
+        echo
+        echo "  The new shell takes effect at the next login."
+    }
+
+    run_logged "zsh + Oh My Zsh" zsh_install_all
+    local rc=$?
+    unset -f zsh_install_all
+    [ "$rc" -eq 0 ] || { log_file "ERROR: zsh setup failed"; return 1; }
+    SYSTEM_SYNCED=1
 
     if has powerlevel10k && yesno "Powerlevel10k" "Run the Powerlevel10k configuration wizard now?\n\nIt needs a terminal using a Nerd Font (e.g. 'MesloLGS Nerd Font') to render correctly.\nIf you skip it, the wizard starts automatically the first time '$TARGET_USER' opens zsh."; then
         clear
