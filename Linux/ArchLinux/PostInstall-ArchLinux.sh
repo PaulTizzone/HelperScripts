@@ -8,7 +8,8 @@
 #   with sbctl, git, base-devel, pacman-contrib and sudo already installed.
 #
 # Phases: Secure Boot (+ LUKS/TPM2 once Secure Boot is verified), Plasma,
-#         AUR helper, zsh, firewall, printing, shell tweaks, summary.
+#         AUR helper, zsh, firewall, printing, shell tweaks, auto-updater,
+#         summary.
 #
 # NOTE: 'set -e' is intentionally NOT used. dialog returns non-zero when the user
 # presses Back/Esc, which is normal flow here. Failures are checked explicitly.
@@ -25,6 +26,10 @@ LOG_FILE="/root/arch-postinstall.log"
 DONE_FILE="/root/.postinstall_done"           # checked by the installer's login hook
 SCRIPT_DEST="/root/PostInstall-ArchLinux.sh"  # what the login hook launches
 HOOK_TAG="ARCH-INSTALLER POSTINSTALL HOOK"
+UPDATER_URL="https://raw.githubusercontent.com/PaulTizzone/HelperScripts/main/Linux/ArchLinux/Update-ArchLinux.sh"
+UPDATER_MARKER="# HelperScripts:Update-ArchLinux"     # line 2 of the updater
+UPDATER_BIN="/usr/local/bin/update"
+UPDATER_DESKTOP="/usr/share/applications/full-system-update.desktop"
 SUDOERS_TMP="/etc/sudoers.d/99-postinstall-tmp"
 EFI_GUID="8be4df61-93ca-11d2-aa0d-00e098032b8c"   # EFI_GLOBAL_VARIABLE
 SBCTL_DIR="/var/lib/sbctl/keys"
@@ -38,7 +43,8 @@ PHASES=(
     "5" "Firewall (UFW / GUFW)"
     "6" "Printing (CUPS)"
     "7" "Shell tweaks & paccache.timer"
-    "8" "Summary & reboot"
+    "8" "Auto-updater ('update' command + KDE menu entry)"
+    "9" "Summary & reboot"
 )
 
 usage() {
@@ -191,13 +197,19 @@ flag_text() { case "$1" in 1) echo Yes ;; 0) echo No ;; *) echo unknown ;; esac;
 #   - put the hook in the file a bash login shell actually reads: only the
 #     FIRST existing of .bash_profile / .bash_login / .profile is read
 #     (plus .zprofile if root's shell is zsh)
-ensure_autorun() {
-    local self f files=()
+# Keep an up-to-date copy of this script at $SCRIPT_DEST.
+ensure_script_copy() {
+    local self
     self=$(realpath "$0" 2>/dev/null || echo "$0")
     if [ "$self" != "$SCRIPT_DEST" ] && [ -f "$self" ]; then
         cp -f "$self" "$SCRIPT_DEST"
     fi
     chmod +x "$SCRIPT_DEST" 2>/dev/null
+}
+
+ensure_autorun() {
+    local f files=()
+    ensure_script_copy
     rm -f "$DONE_FILE"
 
     for f in /root/.bash_profile /root/.bash_login /root/.profile; do
@@ -368,16 +380,35 @@ sb_setup() {
     fi
 
     sb_set_state pending_verify
-    ensure_autorun
-    if yesno "Reboot Required" "Keys are enrolled, automatic signing works and every EFI binary is signed.\n\nA reboot is needed to activate Secure Boot. Log in as root afterwards and this script re-launches automatically to verify:\n\n  Installed:   sbctl is installed\n  Setup Mode:  disabled\n  Secure Boot: enabled\n\nIf that succeeds, LUKS + TPM2 auto-unlock is set up next.\n\nWARNING: if you do NOT reboot now, TPM2 auto-unlock is skipped. Binding the TPM\nbefore Secure Boot is active would not work (the measurements change at the\nreboot) and it would have to be reconfigured.\n\nReboot now?"; then
+    ensure_script_copy
+
+    local tpm_note reason
+    reason=$(tpm_skip_reason)
+    if [ -z "$reason" ]; then
+        tpm_note="If that succeeds, LUKS + TPM2 auto-unlock is set up next.\n\nWARNING: if you choose No (continue without rebooting), TPM2 auto-unlock is\nSKIPPED. Binding the TPM before Secure Boot is active would not work and would\nhave to be redone. To set up TPM2 later: reboot, log in as root and run\n\n    bash $SCRIPT_DEST\n\nIt verifies Secure Boot and then sets up TPM2 automatically."
+    else
+        tpm_note="TPM2 auto-unlock will be skipped: $reason.\n\nIf you choose No, verify Secure Boot later by rebooting, logging in as root\nand running:  bash $SCRIPT_DEST"
+    fi
+
+    if yesno "Reboot Required" "Keys are enrolled, automatic signing works and every EFI binary is signed.\n\nA reboot is needed to activate Secure Boot. Log in as root afterwards and this script re-launches automatically to verify:\n\n  Installed:   sbctl is installed\n  Setup Mode:  disabled\n  Secure Boot: enabled\n\n${tpm_note}\n\nReboot now?  (No = continue with the other phases)"; then
         reboot_and_exit systemctl reboot
     fi
-    msg "Secure Boot" "Reboot skipped, so LUKS + TPM2 setup is skipped too.\n\nThe script will re-launch on the next root login after you reboot, verify Secure Boot and then offer TPM2 setup."
+    log_file "reboot after Secure Boot enrolment skipped; TPM2 deferred"
+}
+
+# True if the system booted via UEFI and the firmware supports Secure Boot.
+sb_supported() {
+    [ -d /sys/firmware/efi ] && [ -e "/sys/firmware/efi/efivars/SecureBoot-$EFI_GUID" ]
 }
 
 phase_secureboot() {
-    if [ ! -d /sys/firmware/efi ]; then
-        msg "Secure Boot" "This system was not booted in UEFI mode. Secure Boot setup is not possible."
+    if ! sb_supported; then
+        if [ -d /sys/firmware/efi ]; then
+            msg "Secure Boot" "The firmware does not report Secure Boot support.\n\nSecure Boot and TPM2 auto-unlock setup are skipped."
+        else
+            msg "Secure Boot" "This system was not booted in UEFI mode, so Secure Boot is not available.\n\nSecure Boot and TPM2 auto-unlock setup are skipped."
+        fi
+        sb_set_state skipped
         return 0
     fi
     command -v sbctl &>/dev/null || pac sbctl || return 1
@@ -394,8 +425,10 @@ phase_secureboot() {
         sb_sign_all   # idempotent; catches anything added since
         show_text "sbctl status" "$(sbctl status 2>&1)"
         show_text "sbctl verify" "$(sbctl verify 2>&1)"
-        msg "Secure Boot" "SUCCESS: Secure Boot is enabled and boot binaries are signed.\n\n  Installed:   sbctl is installed\n  Setup Mode:  disabled\n  Secure Boot: enabled\n\nThe sbctl pacman hook keeps future kernel and bootloader updates signed automatically.\n\nNext: LUKS + TPM2 auto-unlock."
-        phase_luks_tpm
+        local reason
+        reason=$(tpm_skip_reason)
+        msg "Secure Boot" "SUCCESS: Secure Boot is enabled and boot binaries are signed.\n\n  Installed:   sbctl is installed\n  Setup Mode:  disabled\n  Secure Boot: enabled\n\nThe sbctl pacman hook keeps future kernel and bootloader updates signed automatically.\n\n$([ -z "$reason" ] && echo "Next: LUKS + TPM2 auto-unlock." || echo "TPM2 auto-unlock skipped: $reason.")"
+        [ -z "$reason" ] && phase_luks_tpm
         return 0
     fi
 
@@ -423,7 +456,7 @@ phase_secureboot() {
 
     # ── Setup Mode enabled: first-time setup ──
     if [ "$setup" = "1" ]; then
-        choice=$(menu "Secure Boot Setup" "Current state:\n\n  sbctl installed (keys enrolled): $([ "$owns" -eq 1 ] && echo Yes || echo No)\n  Firmware Setup Mode:             Enabled\n  Secure Boot:                     $(flag_text "$sb")\n\nThis will:\n  1. sbctl create-keys + sbctl enroll-keys -m (Microsoft keys kept)\n  2. Sign every unsigned EFI binary from sbctl verify\n  3. Reinstall the kernel to confirm automatic signing works\n  4. Verify signatures, then reboot and re-check automatically" "setup" \
+        choice=$(menu "Secure Boot Setup" "Current state:\n\n  sbctl installed (keys enrolled): $([ "$owns" -eq 1 ] && echo Yes || echo No)\n  Firmware Setup Mode:             Enabled\n  Secure Boot:                     $(flag_text "$sb")\n\nThis will:\n  1. sbctl create-keys + sbctl enroll-keys -m (Microsoft keys kept)\n  2. Sign every unsigned EFI binary from sbctl verify\n  3. Reinstall the kernel to confirm automatic signing works\n  4. Verify signatures, then reboot and re-check automatically\n\nTPM2 auto-unlock: $(r=$(tpm_skip_reason); [ -z "$r" ] && echo "set up after the reboot (encrypted disk + TPM 2.0 found)" || echo "skipped ($r)")" "setup" \
             "setup" "Set up Secure Boot now" \
             "skip"  "Skip Secure Boot setup (will not ask again)" \
             "back"  "Back (decide later)") || return 0
@@ -445,7 +478,6 @@ phase_secureboot() {
 # Runs once when the script starts (menu mode): offer Secure Boot first unless
 # it is already verified or the user skipped it.
 sb_autorun() {
-    [ -d /sys/firmware/efi ] || return 0
     case "$(sb_state)" in done|skipped) return 0 ;; esac
     phase_secureboot
 }
@@ -467,17 +499,31 @@ find_luks_dev() {
     echo "$dev"
 }
 
+# True if a usable TPM 2.0 device exists (/dev/tpmrm0 only exists for TPM 2.0).
+tpm2_present() {
+    [ -e /dev/tpmrm0 ] || return 1
+    local v=/sys/class/tpm/tpm0/tpm_version_major
+    [ ! -r "$v" ] || [ "$(cat "$v" 2>/dev/null)" = "2" ]
+}
+
+# Prints why TPM2 auto-unlock cannot be set up, or nothing if it can:
+# needs (A) an encrypted (LUKS) system and (B) a TPM 2.0 device.
+tpm_skip_reason() {
+    if [ -z "$(find_luks_dev)" ]; then
+        echo "the system is not encrypted (no LUKS device)"
+    elif ! tpm2_present; then
+        echo "no TPM 2.0 device found (enable TPM / fTPM / PTT in the firmware)"
+    fi
+}
+
 phase_luks_tpm() {
-    local dev
+    local dev reason
+    reason=$(tpm_skip_reason)
+    if [ -n "$reason" ]; then
+        msg "TPM2 Auto-Unlock" "Skipped: $reason."
+        return 0
+    fi
     dev=$(find_luks_dev)
-    if [ -z "$dev" ]; then
-        msg "LUKS" "No LUKS-encrypted device detected. Nothing to do."
-        return 0
-    fi
-    if [ ! -e /dev/tpmrm0 ]; then
-        msg "TPM" "LUKS device found ($dev) but no TPM 2.0 device (/dev/tpmrm0) is available.\n\nCheck that the TPM/fTPM is enabled in the firmware."
-        return 0
-    fi
 
     yesno "TPM2 Auto-Unlock" "LUKS device: $dev\n\nThis will bind a new key slot to the TPM so the disk unlocks automatically at boot.\nYour passphrase stays as a fallback.\n\nProceed?" || return 0
 
@@ -731,9 +777,9 @@ phase_zsh() {
 
 phase_firewall() {
     local choice
-    choice=$(menu "Firewall" "Select a firewall:" "ufw" \
-        "ufw"  "UFW — Uncomplicated Firewall (command line)" \
+    choice=$(menu "Firewall" "Select a firewall:" "gufw" \
         "gufw" "UFW + GUFW graphical front-end (GTK)" \
+        "ufw"  "UFW only — Uncomplicated Firewall (command line)" \
         "none" "Skip") || return 0
     [ "$choice" = "none" ] && { msg "Skipped" "No firewall installed."; return 0; }
 
@@ -860,7 +906,46 @@ phase_shell() {
 }
 
 # ============================================================================
-# PHASE 8: Summary & reboot
+# PHASE 8: Auto-updater (Update-ArchLinux.sh)
+# ============================================================================
+
+phase_autoupdate() {
+    local already=""
+    [ -x "$UPDATER_BIN" ] && sed -n 2p "$UPDATER_BIN" | grep -qxF "$UPDATER_MARKER" \
+        && already="\n\nNOTE: it is already installed; this will reinstall the latest version."
+
+    yesno "Auto-Updater" "Install the Arch Linux updater?\n\nIt is downloaded from GitHub:\n  $UPDATER_URL\n\nand installs:\n  - the 'update' command          ($UPDATER_BIN)\n  - a KDE menu entry               'Full System Update'\n\nIt updates official packages, AUR packages and Flatpaks in one go.\nRun 'update --help' as your normal user for the options.${already}" || return 0
+
+    command -v curl &>/dev/null || pac curl || return 1
+    pick_user || return 1   # the updater refuses to run as root: install as the user
+
+    local dir
+    dir=$(as_user mktemp -d /tmp/update-install.XXXXXX) || { fail "Could not create a temporary directory."; return 1; }
+
+    grant_nopasswd || { rm -rf "$dir"; fail "Could not set up temporary sudo access."; return 1; }
+    local rc=0
+    run_logged "Installing the auto-updater" as_user bash -c '
+        set -e
+        echo "==> Downloading $2"
+        curl -fsSL --connect-timeout 10 --max-time 60 "$2" -o "$1/Update-ArchLinux.sh"
+        if ! sed -n 2p "$1/Update-ArchLinux.sh" | grep -qxF "$3"; then
+            echo "FAILED: the download is not Update-ArchLinux.sh"; exit 1
+        fi
+        bash -n "$1/Update-ArchLinux.sh"
+        echo "==> Installing"
+        bash "$1/Update-ArchLinux.sh" --install' _ "$dir" "$UPDATER_URL" "$UPDATER_MARKER" || rc=$?
+    revoke_nopasswd
+    rm -rf "$dir"
+
+    if [ "$rc" -ne 0 ] || [ ! -x "$UPDATER_BIN" ] || [ ! -f "$UPDATER_DESKTOP" ]; then
+        fail "Installing the auto-updater failed. See $LOG_FILE."
+        return 1
+    fi
+    msg "Auto-Updater" "Installed.\n\n  Command:    $UPDATER_BIN  (run 'update' as your normal user)\n  KDE entry:  Full System Update  (Applications > System)\n\nUseful commands:\n  update --full        system, AUR and Flatpak\n  update --help        all options\n  update --uninstall   remove it again"
+}
+
+# ============================================================================
+# PHASE 9: Summary & reboot
 # ============================================================================
 
 phase_summary() {
@@ -896,6 +981,7 @@ phase_summary() {
     s+="Firewall (UFW):       $(systemctl is-enabled ufw.service 2>/dev/null || echo 'not installed')\n"
     s+="CUPS:                 $(systemctl is-enabled cups.service 2>/dev/null || echo 'not installed')\n"
     s+="paccache.timer:       $(systemctl is-enabled paccache.timer 2>/dev/null || echo 'not enabled')\n"
+    s+="Auto-updater:         $([ -x "$UPDATER_BIN" ] && echo "installed ($UPDATER_BIN)" || echo 'not installed')\n"
 
     if yesno "Post-Install Summary" "$s\nPost-install is finished. Reboot now?\n(Choose No to return to the menu.)"; then
         touch "$DONE_FILE"
@@ -919,7 +1005,8 @@ run_phase() {
         5) phase_firewall ;;
         6) phase_printing ;;
         7) phase_shell ;;
-        8) phase_summary ;;
+        8) phase_autoupdate ;;
+        9) phase_summary ;;
         *) echo "Unknown phase: $1" >&2; return 1 ;;
     esac
 }
@@ -942,7 +1029,7 @@ main_menu() {
         case "$choice" in
             Q) break ;;
             A) run_all ;;
-            *) run_phase "$choice"; [ "$choice" -lt 8 ] && default=$((choice + 1)) ;;
+            *) run_phase "$choice"; [ "$choice" -lt 9 ] && default=$((choice + 1)) ;;
         esac
     done
     clear
@@ -958,11 +1045,8 @@ case "${1:-}" in
     *)        echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
 esac
 
-# Secure Boot is waiting for its post-reboot check: keep the login hook armed
-# (non-zero exit = the hook does not create $DONE_FILE).
 if [ "$(sb_state)" = "pending_verify" ]; then
-    ensure_autorun
-    echo "Secure Boot verification is pending: this script re-launches on the next root login after a reboot."
-    exit 1
+    echo "Secure Boot is waiting for a reboot. To verify it and set up TPM2 afterwards,"
+    echo "log in as root and run:  bash $SCRIPT_DEST"
 fi
 exit 0
