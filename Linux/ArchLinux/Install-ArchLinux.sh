@@ -2,9 +2,10 @@
 # Arch Linux Automated Installer with Terminal GUI (dialog)
 # Bootstrapped from a live Arch ISO via curl fetch → direct execution
 #
-# Layout:  ESP (1G, FAT32) mounted at /efi  +  btrfs (@, @home, @log, @cache),
-#          optionally inside LUKS2.  Boot: systemd-boot + Unified Kernel Image
-#          (built by mkinitcpio) because systemd-boot cannot read btrfs.
+# Layout:  ESP (1G, FAT32) mounted at /efi  +  root filesystem, optionally inside LUKS2:
+#            btrfs (default): subvolumes @, @home, @log, @cache
+#            ext4:            a single partition mounted as / (nothing else)
+#          Boot: systemd-boot + Unified Kernel Image (built by mkinitcpio).
 #
 # NOTE: 'set -e' is intentionally NOT used. dialog returns non-zero when the user
 # presses Back/Esc, which is normal flow here. Failures are checked explicitly.
@@ -22,6 +23,7 @@ DEFAULT_COUNTRY="AU"
 DEFAULT_TIMEZONE="Australia/Sydney"
 KEYMAP="us"
 BTRFS_OPTS="noatime,compress=zstd"
+EXT4_OPTS="noatime"
 LUKS_NAME="linux"
 POSTINSTALL_URL="https://raw.githubusercontent.com/PaulTizzone/HelperScripts/main/Linux/ArchLinux/PostInstall-ArchLinux.sh"
 LOG_FILE="/tmp/arch-installer.log"   # copied to /mnt/root at the end
@@ -184,7 +186,7 @@ phase_disk_select() {
     [ -n "$sel" ] || return 1
 
     MAINDISK="$sel"
-    msg "Disk Selected" "Main disk: /dev/$MAINDISK\n\nLayout:\n  $(efi_part)  EFI   (1 GB)\n  $(root_part)  btrfs (rest, or size you choose)"
+    msg "Disk Selected" "Main disk: /dev/$MAINDISK\n\nLayout:\n  $(efi_part)  EFI   (1 GB)\n  $(root_part)  root filesystem (rest, or size you choose)"
 }
 
 # ── Phase 3: LUKS ────────────────────────────────────────────────────────────
@@ -193,7 +195,7 @@ phase_luks_toggle() {
     local sel default="no"
     [ "$USE_LUKS" -eq 1 ] && default="yes"
     sel=$(menu "LUKS Encryption" \
-        "Encrypt the btrfs partition with LUKS2?\n\nYou will set a passphrase that is asked at every boot." \
+        "Encrypt the root partition with LUKS2?\n\nYou will set a passphrase that is asked at every boot." \
         "$default" \
         "yes" "Enable LUKS2 encryption" \
         "no"  "No encryption") || return 1
@@ -208,6 +210,18 @@ phase_luks_toggle() {
     fi
 }
 
+# ── Phase 3b: Filesystem ─────────────────────────────────────────────────────
+
+phase_fs_select() {
+    local sel
+    sel=$(menu "Root Filesystem" \
+        "Filesystem for the root partition.\n\nbtrfs: subvolumes @, @home, @log, @cache (zstd compression)\next4:  one single partition mounted as / (no subvolumes)" \
+        "$FS_TYPE" \
+        "btrfs" "btrfs with subvolumes (default)" \
+        "ext4"  "ext4, single root partition") || return 1
+    FS_TYPE="$sel"
+}
+
 # ── Phase 4: Partitioning ────────────────────────────────────────────────────
 
 phase_partition() {
@@ -218,8 +232,8 @@ phase_partition() {
 
     local size
     while true; do
-        size=$(input "Btrfs Partition Size" \
-            "Size of the btrfs partition in GB (disk is ${disk_gb} GB).\n\nLeave blank to use all remaining space.\nThe EFI partition is 1 GB." \
+        size=$(input "Root Partition Size" \
+            "Size of the root ($FS_TYPE) partition in GB (disk is ${disk_gb} GB).\n\nLeave blank to use all remaining space.\nThe EFI partition is 1 GB." \
             "$PART_SIZE") || return 1
         size="${size//[[:space:]]/}"; size="${size%[Gg]}"
         if [ -z "$size" ]; then break; fi
@@ -231,7 +245,7 @@ phase_partition() {
     yesno "Confirm Wipe" "This will ERASE ALL DATA on /dev/$MAINDISK!\n\nProceed with partitioning?" || return 1
 
     log_file "Partitioning /dev/$MAINDISK (size='${PART_SIZE:-rest}')"
-    invalidate_after 3
+    invalidate_after 4
     cleanup_mounts
 
     local end="0"
@@ -257,7 +271,7 @@ phase_format_mount() {
     fi
     [ -b "$(root_part)" ] || { fail "$(root_part) not found. Run 'Partitioning' first."; return 1; }
 
-    invalidate_after 4
+    invalidate_after 5
     cleanup_mounts
 
     quiet mkfs.fat -F32 -n EFI "$(efi_part)" || { fail "Failed to format the EFI partition."; return 1; }
@@ -271,20 +285,26 @@ phase_format_mount() {
 
     local dev
     dev=$(mount_dev)
-    quiet mkfs.btrfs -f -L LINUX "$dev" || { fail "Failed to format the btrfs partition."; return 1; }
+    if [ "$FS_TYPE" = "ext4" ]; then
+        quiet mkfs.ext4 -F -L LINUX "$dev" || { fail "Failed to format the ext4 partition."; return 1; }
+        mount -o "$EXT4_OPTS" "$dev" /mnt || { fail "Could not mount $dev."; return 1; }
+        mkdir -p /mnt/efi
+    else
+        quiet mkfs.btrfs -f -L LINUX "$dev" || { fail "Failed to format the btrfs partition."; return 1; }
 
-    mount "$dev" /mnt >>"$LOG_FILE" 2>&1 || { fail "Could not mount $dev."; return 1; }
-    local sv
-    for sv in @ @home @log @cache; do
-        btrfs subvolume create "/mnt/$sv" >>"$LOG_FILE" 2>&1 || { fail "Failed to create subvolume $sv."; return 1; }
-    done
-    umount /mnt
+        mount "$dev" /mnt >>"$LOG_FILE" 2>&1 || { fail "Could not mount $dev."; return 1; }
+        local sv
+        for sv in @ @home @log @cache; do
+            btrfs subvolume create "/mnt/$sv" >>"$LOG_FILE" 2>&1 || { fail "Failed to create subvolume $sv."; return 1; }
+        done
+        umount /mnt
 
-    mount -o "$BTRFS_OPTS,subvol=@" "$dev" /mnt || { fail "Failed to mount subvolume @."; return 1; }
-    mkdir -p /mnt/efi /mnt/home /mnt/var/log /mnt/var/cache
-    mount -o "$BTRFS_OPTS,subvol=@home"  "$dev" /mnt/home      || { fail "Failed to mount @home.";  return 1; }
-    mount -o "$BTRFS_OPTS,subvol=@log"   "$dev" /mnt/var/log   || { fail "Failed to mount @log.";   return 1; }
-    mount -o "$BTRFS_OPTS,subvol=@cache" "$dev" /mnt/var/cache || { fail "Failed to mount @cache."; return 1; }
+        mount -o "$BTRFS_OPTS,subvol=@" "$dev" /mnt || { fail "Failed to mount subvolume @."; return 1; }
+        mkdir -p /mnt/efi /mnt/home /mnt/var/log /mnt/var/cache
+        mount -o "$BTRFS_OPTS,subvol=@home"  "$dev" /mnt/home      || { fail "Failed to mount @home.";  return 1; }
+        mount -o "$BTRFS_OPTS,subvol=@log"   "$dev" /mnt/var/log   || { fail "Failed to mount @log.";   return 1; }
+        mount -o "$BTRFS_OPTS,subvol=@cache" "$dev" /mnt/var/cache || { fail "Failed to mount @cache."; return 1; }
+    fi
     mount -o fmask=0077,dmask=0077 "$(efi_part)" /mnt/efi      || { fail "Failed to mount the EFI partition."; return 1; }
 
     show_text "Filesystem Layout" "$(lsblk -f "/dev/$MAINDISK")"
@@ -334,10 +354,11 @@ phase_mirrors() {
 phase_pacstrap() {
     mountpoint -q /mnt || { fail "Nothing is mounted at /mnt. Complete 'Format & Mount' first."; return 1; }
 
-    local pkgs=(base linux linux-firmware btrfs-progs cryptsetup base-devel pacman-contrib
+    local pkgs=(base linux linux-firmware cryptsetup base-devel pacman-contrib
                 nano git unzip sbctl systemd-ukify networkmanager sudo openssh
                 bluez bluez-utils dialog zram-generator)
     local notes=""
+    [ "$FS_TYPE" = "btrfs" ] && pkgs+=(btrfs-progs)
 
     local cpu_vendor
     cpu_vendor=$(awk -F': *' '/^vendor_id/ {print $2; exit}' /proc/cpuinfo)
@@ -501,13 +522,14 @@ phase_boot_config() {
     uuid=$(blkid -s UUID -o value "$(root_part)")
     [ -n "$uuid" ] || { fail "Could not read the UUID of $(root_part)."; return 1; }
 
-    local hooks cmdline
+    local hooks cmdline rootflags=""
+    [ "$FS_TYPE" = "btrfs" ] && rootflags="rootflags=subvol=@ "
     if [ "$USE_LUKS" -eq 1 ]; then
         hooks="base systemd autodetect microcode modconf kms keyboard sd-vconsole block sd-encrypt filesystems fsck"
-        cmdline="rd.luks.name=${uuid}=${LUKS_NAME} root=/dev/mapper/${LUKS_NAME} rootflags=subvol=@ rw quiet"
+        cmdline="rd.luks.name=${uuid}=${LUKS_NAME} root=/dev/mapper/${LUKS_NAME} ${rootflags}rw quiet"
     else
         hooks="base systemd autodetect microcode modconf kms keyboard sd-vconsole block filesystems fsck"
-        cmdline="root=UUID=${uuid} rootflags=subvol=@ rw quiet"
+        cmdline="root=UUID=${uuid} ${rootflags}rw quiet"
     fi
 
     sed -i "s|^HOOKS=.*|HOOKS=($hooks)|" /mnt/etc/mkinitcpio.conf
@@ -634,7 +656,8 @@ phase_review_reboot() {
     review+="Username:      $USER_NAME\n"
     review+="Main disk:     /dev/$MAINDISK\n"
     review+="LUKS:          $([ "$USE_LUKS" -eq 1 ] && echo YES || echo NO)\n"
-    review+="Btrfs size:    $([ -n "$PART_SIZE" ] && echo "${PART_SIZE} GB" || echo "rest of disk")\n"
+    review+="Filesystem:    $FS_TYPE\n"
+    review+="Root size:     $([ -n "$PART_SIZE" ] && echo "${PART_SIZE} GB" || echo "rest of disk")\n"
     review+="Mirrors:       $REFLECTOR_COUNTRY\n"
     review+="Locale:        $PRIMARY_LOCALE\n"
     review+="Timezone:      $TIMEZONE\n"
@@ -656,6 +679,7 @@ PHASE_NAMES=(
     "Prerequisites (network, UEFI)"
     "Select Main Disk"
     "LUKS Encryption"
+    "Filesystem (btrfs / ext4)"
     "Partitioning"
     "Format & Mount"
     "Mirrors (country)"
@@ -670,7 +694,7 @@ PHASE_NAMES=(
     "Review & Reboot"
 )
 PHASE_FUNCS=(
-    phase_prereqs phase_disk_select phase_luks_toggle phase_partition phase_format_mount
+    phase_prereqs phase_disk_select phase_luks_toggle phase_fs_select phase_partition phase_format_mount
     phase_mirrors phase_pacstrap phase_fstab phase_locale phase_hostname_user
     phase_boot_config phase_chroot phase_loader_conf phase_fetch_postinstall phase_review_reboot
 )
@@ -682,6 +706,7 @@ for ((i = 0; i < N_PHASES; i++)); do PHASE_DONE[i]=0; done
 MAINDISK=""
 USE_LUKS=0
 LUKS_PASS=""
+FS_TYPE="btrfs"
 PART_SIZE=""
 REFLECTOR_COUNTRY="$DEFAULT_COUNTRY"
 PRIMARY_LOCALE="en_AU.UTF-8"
@@ -713,8 +738,8 @@ run_from() {
         log_file "== ${PHASE_NAMES[i]} =="
         "${PHASE_FUNCS[i]}" || return 1
         PHASE_DONE[i]=1
-        # Changing disk/LUKS choice makes later disk work stale
-        { [ "$i" -eq 1 ] || [ "$i" -eq 2 ]; } && invalidate_after "$i"
+        # Changing disk/LUKS/filesystem choice makes later disk work stale
+        { [ "$i" -eq 1 ] || [ "$i" -eq 2 ] || [ "$i" -eq 3 ]; } && invalidate_after "$i"
         i=$((i + 1))
         [ "$i" -lt "$N_PHASES" ] && [ "${PHASE_DONE[i]}" -eq 1 ] && return 0
     done

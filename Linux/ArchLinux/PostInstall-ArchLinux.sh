@@ -3,7 +3,7 @@
 # Post-Install Configuration Script for Arch Linux
 # ============================================================================
 # Runs after first boot (as root) on a system built by Install-ArchLinux.sh:
-#   systemd-boot + mkinitcpio Unified Kernel Images on /efi, btrfs,
+#   systemd-boot + mkinitcpio Unified Kernel Images on /efi, btrfs or ext4,
 #   optionally LUKS2 (sd-encrypt, kernel cmdline in /etc/cmdline.d/root.conf),
 #   with sbctl, git, base-devel, pacman-contrib and sudo already installed.
 #
