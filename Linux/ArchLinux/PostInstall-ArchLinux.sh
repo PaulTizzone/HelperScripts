@@ -1,6 +1,7 @@
 #!/usr/bin/bash
 # ============================================================================
 # Post-Install Configuration Script for Arch Linux
+# Docs: docs/Linux/ArchLinux/PostInstall-ArchLinux.md
 # ============================================================================
 # Runs after first boot (as root) on a system built by Install-ArchLinux.sh:
 #   systemd-boot + mkinitcpio Unified Kernel Images on /efi, btrfs or ext4,

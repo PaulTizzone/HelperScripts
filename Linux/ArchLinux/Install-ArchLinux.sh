@@ -1,5 +1,6 @@
 #!/usr/bin/bash
 # Arch Linux Automated Installer with Terminal GUI (dialog)
+# Docs: docs/Linux/ArchLinux/Install-ArchLinux.md
 # Bootstrapped from a live Arch ISO via curl fetch → direct execution
 #
 # Layout:  ESP (1G, FAT32) mounted at /efi  +  root filesystem, optionally inside LUKS2:
