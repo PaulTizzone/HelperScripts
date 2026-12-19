@@ -11,23 +11,17 @@
 
 > [!IMPORTANT]
 > **AI Disclaimer.** The scripts in this collection (repository) were human-written (mostly by myself) and AI-refactored/optimised. Some AI tools — namely Qwen and Claude — were used for script enhancements and optimisations. All the original code and logic was human-written for sysadmin use and re-factored by AI for public and widespread ease-of-use.
-> 
-> All of the original scripts were typically human written as automations or in files intended to be run line-by-line depending on situation. AI Tools have enhanced and refactored this code to include checks and further automations to them all entirely with runnable wizards / guidance.
 
-## Quick Installation
+## Documentation
 
-### Arch Linux Installation
+Every script has its own page under [docs/](docs/), mirroring the repository layout.
 
-Run the following command from a live Arch Linux installation ISO media:
+### Linux
 
-```bash
-curl -sSL https://raw.githubusercontent.com/PaulTizzone/HelperScripts/main/Linux/ArchLinux/Install-ArchLinux.sh | bash -
-```
+#### ArchLinux
 
-This fetches and runs the interactive Arch Linux installer with a `dialog` terminal GUI. It guides you through disk selection, LUKS encryption toggle, partitioning options, mirror/locale configuration, and user creation — no hardcoded values.
-
-#### Running the Post-Install Script (Local)
-
-After installation, the Post-Install script (`PostInstall-ArchLinux.sh`) configures your system with a second `dialog` GUI: desktop environment selection, AUR helper, zsh plugins, printing, firewall, and more. It runs **on first boot** inside your installed Arch Linux — not from the live ISO.
-
-The script also supports interactive menu mode (default when no flags are given) and a run-all mode. A one-time auto-launch hook is injected into `/root/.profile` during installation so the script runs automatically on your very first root login.
+| Document | Summary |
+|---|---|
+| [Install-ArchLinux](docs/Linux/ArchLinux/Install-ArchLinux.md) | Interactive Arch installer (UEFI, optional LUKS2, btrfs/ext4, systemd-boot UKI). |
+| [PostInstall-ArchLinux](docs/Linux/ArchLinux/PostInstall-ArchLinux.md) | First-boot wizard: Secure Boot, TPM2, Plasma, AUR helper, zsh, firewall. |
+| [Update-ArchLinux](docs/Linux/ArchLinux/Update-ArchLinux.md) | One-command updater for pacman, AUR and Flatpak, with optional extras. |

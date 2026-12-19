@@ -1,11 +1,23 @@
 # Update-ArchLinux
 
 > [!NOTE]
-> Interim location. This page will move when the documentation is restructured ([#7](https://github.com/PaulTizzone/HelperScripts/issues/7)).
+> **Designed to follow [PostInstall-ArchLinux](PostInstall-ArchLinux.md)**, which installs it as the `update` command on a system built by [Install-ArchLinux](Install-ArchLinux.md). It is more flexible than the other two: it detects what is installed (AUR helper, Flatpak, fwupd, CachyOS and so on) and skips what is missing, so it can be used on Arch systems not set up by these scripts. It can't cover every possible configuration, so unusual setups may still run into issues.
 
-A sequential updater for Arch Linux and CachyOS. It updates official repo packages (pacman), AUR packages (paru or yay) and Flatpaks (system and user) one after another. Optional extras cover mirror refresh, firmware, orphan removal and package cache maintenance.
+**Summary:** a sequential updater for Arch Linux and CachyOS. It updates official repo packages (pacman), AUR packages (paru or yay) and Flatpaks (system and user) one after another, with optional extras: mirror refresh, firmware, orphan removal and package cache maintenance.
 
-Script: [`Linux/ArchLinux/Update-ArchLinux.sh`](../Linux/ArchLinux/Update-ArchLinux.sh)
+- **Script:** [Linux/ArchLinux/Update-ArchLinux.sh](../../../Linux/ArchLinux/Update-ArchLinux.sh)
+- **Run as:** a normal user with `sudo` (never root)
+- **Quick start:**
+
+```bash
+curl -fsSLo Update-ArchLinux.sh https://raw.githubusercontent.com/PaulTizzone/HelperScripts/main/Linux/ArchLinux/Update-ArchLinux.sh
+bash Update-ArchLinux.sh --install   # installs the `update` command
+update                               # opens the checkbox menu
+```
+
+---
+
+## Details
 
 ## Requirements
 

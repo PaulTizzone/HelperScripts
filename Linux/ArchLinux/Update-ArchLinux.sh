@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 # HelperScripts:Update-ArchLinux
-# Version: 1.1.0
+# Version: 1.1.1
 # ============================================================================
 # Update-ArchLinux.sh - sequential system updater for Arch Linux and CachyOS
 # ============================================================================
@@ -13,7 +13,7 @@
 # --install adds the 'update' command and a KDE menu entry, "Full System Update".
 #
 # Logs: /var/log/update/ (last 10 runs kept)
-# Docs: docs/Update-ArchLinux.md
+# Docs: docs/Linux/ArchLinux/Update-ArchLinux.md
 #
 # Lines 2 and 3 are checked by --self-update: keep the marker on line 2 as it
 # is, and bump the version on line 3 whenever the script changes.
