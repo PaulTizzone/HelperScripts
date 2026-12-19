@@ -357,7 +357,7 @@ phase_pacstrap() {
 
     local pkgs=(base linux linux-firmware cryptsetup base-devel pacman-contrib
                 nano git unzip sbctl systemd-ukify networkmanager sudo openssh
-                bluez bluez-utils dialog zram-generator)
+                bluez bluez-utils dialog zram-generator reflector fwupd)
     local notes=""
     [ "$FS_TYPE" = "btrfs" ] && pkgs+=(btrfs-progs)
 
