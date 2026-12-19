@@ -1,7 +1,7 @@
 # HelperScripts
 
 <p align="center">
-  <a href="https://github.com/PaulTizzone/HelperScripts/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/PaulTizzone/HelperScripts/lint.yml?branch=main&label=checks" alt="checks"></a>
+  <a href="https://github.com/PaulTizzone/HelperScripts/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/PaulTizzone/HelperScripts/lint.yml?branch=main&label=lint" alt="lint"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/PaulTizzone/HelperScripts" alt="GPL-3.0 licence"></a>
   <a href="https://github.com/PaulTizzone/HelperScripts/commits/main"><img src="https://img.shields.io/github/last-commit/PaulTizzone/HelperScripts" alt="Last commit"></a>
   <a href="#ai-disclaimer"><img src="https://img.shields.io/badge/code-AI--assisted-blueviolet" alt="AI-assisted code"></a>
@@ -24,4 +24,4 @@ Every script has its own page under [docs/](docs/), mirroring the repository lay
 |---|---|
 | [Install-ArchLinux](docs/Linux/ArchLinux/Install-ArchLinux.md) | Interactive Arch installer (UEFI, optional LUKS2, btrfs/ext4, systemd-boot UKI). |
 | [PostInstall-ArchLinux](docs/Linux/ArchLinux/PostInstall-ArchLinux.md) | First-boot wizard: Secure Boot, TPM2, Plasma, AUR helper, zsh, firewall. |
-| [Update-ArchLinux](docs/Linux/ArchLinux/Update-ArchLinux.md) | One-command updater for pacman, AUR and Flatpak, with optional extras. |
+| [Update-ArchLinux](docs/Linux/ArchLinux/Update-ArchLinux.md) | One-command updater for pacman, AUR, Flatpak and dev tools, with optional extras. |

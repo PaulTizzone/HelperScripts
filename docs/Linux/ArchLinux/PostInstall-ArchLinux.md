@@ -46,7 +46,7 @@ In the menu, choosing a phase moves the default to the next one. `A` runs all ph
 | 5 | Firewall | Installs UFW (optionally with the GUFW front-end), sets deny incoming / allow outgoing, and enables it at boot. |
 | 6 | Printing | Installs CUPS and optional extras, and enables the services. |
 | 7 | Shell tweaks & paccache.timer | Enables `paccache.timer` and adds colour aliases to shell rc files. |
-| 8 | Auto-updater | Downloads and installs [Update-ArchLinux](Update-ArchLinux.md). |
+| 8 | Auto-updater | Downloads and installs [Update-ArchLinux](Update-ArchLinux.md) as the `update-archlinux` command. |
 | 9 | Summary & reboot | Shows what is configured and offers to reboot. |
 
 Phases that need a regular user (3, 4, 7 and 8) ask which one to use.
@@ -70,7 +70,7 @@ The flow depends on what the firmware reports:
 
 You can choose **skip** at any prompt; it won't ask again (re-run phase 1 to set it up later).
 
-**LUKS + TPM2 auto-unlock** runs only once Secure Boot is verified, and only when there is a LUKS device and a TPM 2.0 device (`/dev/tpmrm0`). Otherwise the reason is shown and it's skipped. If you decline the Secure Boot reboot, TPM2 is deferred, because binding the TPM before Secure Boot is active would have to be redone.
+**LUKS + TPM2 auto-unlock** runs only once Secure Boot is verified, and only when there is a LUKS device and a TPM 2.0 device (`/dev/tpmrm0`). Otherwise the reason is shown and it's skipped. If you decline the Secure Boot reboot, TPM2 is deferred, because binding the TPM before Secure Boot is active would have to be redone. To finish it later, reboot, log in as root and run phase 1 on its own: `bash /root/PostInstall-ArchLinux.sh --phase 1`. It verifies Secure Boot and then sets up TPM2. The reboot prompt and the message shown when the script exits both give this command.
 
 It then:
 
@@ -81,9 +81,9 @@ It then:
 3. offers to replace an existing TPM2 slot
 4. asks for an existing LUKS passphrase and runs `systemd-cryptenroll`. The passphrase stays as a fallback.
 5. adds `rd.luks.options=<uuid>=tpm2-device=auto` to `/etc/cmdline.d/root.conf`
-6. rebuilds the UKIs (`mkinitcpio -P`) and re-signs them
+6. rebuilds the UKIs (`mkinitcpio -P`) and re-signs them, but only if they are out of date: older than `/etc/cmdline.d/root.conf` (each UKI embeds the kernel command line) or older than the `tpm2-tss` install (`sd-encrypt` only adds the TPM2 libraries if `tpm2-tss` was installed when the image was built). If neither changed, for example when re-enrolling the TPM, the UKIs are left as they are. The kernel is not reinstalled here; that only happens once, as the signing test in Secure Boot setup.
 
-If you later change Secure Boot keys or firmware, re-run phase 1.
+If you later change Secure Boot keys or firmware, re-run phase 1 (`bash /root/PostInstall-ArchLinux.sh --phase 1`).
 
 ### Phase 4: zsh plugins
 
@@ -106,7 +106,7 @@ Existing clones are left alone, so re-running is safe. The new shell takes effec
 
 ### Phase 8: auto-updater
 
-Downloads `Update-ArchLinux.sh` from GitHub as your normal user and checks that line 2 is the expected marker and that it passes `bash -n`. It then runs `--install`, which adds the `update` command (`/usr/local/bin/update`) and a "Full System Update" KDE menu entry. If it's already installed, the latest version is reinstalled.
+Downloads `Update-ArchLinux.sh` from GitHub as your normal user and checks that line 2 is the expected marker and that it passes `bash -n`. It then runs `--install`, which adds the `update-archlinux` command (`/usr/local/bin/update-archlinux`) and a "Full System Update" KDE menu entry that opens its checkbox menu. If it's already installed, the latest version is reinstalled, and an install under the old name `update` is renamed.
 
 ### Auto-launch
 
@@ -128,4 +128,4 @@ The installer adds a login hook to `/root/.profile`. The hook runs the script on
 ### Notes
 
 - `set -e` is deliberately not used. `dialog` returns non-zero on Back/Esc, which is normal flow here, so failures are checked explicitly.
-- The temporary sudoers file used for AUR builds and the updater install is always removed afterwards.
+- The temporary sudoers file used for AUR builds and the updater install is always removed afterwards. It grants your user passwordless sudo and sets `verifypw=any` for that user. Without that, `sudo -v` (used by AUR helpers and the updater) would still ask for your password, because your normal `wheel` rule needs one, and the prompt would be drawn over the progress window.

@@ -6,6 +6,12 @@ A collection of interactive sysadmin helper scripts (Bash, `dialog` TUIs), organ
 
 Documentation is kept in three places. Update all of them whenever a script is added, changed, renamed or removed.
 
+### Keep docs current
+
+- Every commit that changes a script's behaviour, options, prompts, command names, file paths or output also updates its docs page (and the README row if the summary changed), in the same commit. The docs must always describe the latest version of each script.
+- No changelog: describe what the script does now. Replace or remove outdated text instead of adding "changed in" notes (a short migration note is fine when users of an older version need to act or will see something happen, e.g. a renamed command).
+- When a change touches another script's behaviour (e.g. PostInstall installs Update-ArchLinux), check and update that script's messages and docs too.
+
 ### `docs/` mirrors the script tree
 
 - Every script has exactly one `.md` file at the same relative path under `docs/`, named after the script without the extension.

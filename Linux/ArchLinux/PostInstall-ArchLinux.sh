@@ -29,7 +29,7 @@ SCRIPT_DEST="/root/PostInstall-ArchLinux.sh"  # what the login hook launches
 HOOK_TAG="ARCH-INSTALLER POSTINSTALL HOOK"
 UPDATER_URL="https://raw.githubusercontent.com/PaulTizzone/HelperScripts/main/Linux/ArchLinux/Update-ArchLinux.sh"
 UPDATER_MARKER="# HelperScripts:Update-ArchLinux"     # line 2 of the updater
-UPDATER_BIN="/usr/local/bin/update"
+UPDATER_BIN="/usr/local/bin/update-archlinux"
 UPDATER_DESKTOP="/usr/share/applications/full-system-update.desktop"
 SUDOERS_TMP="/etc/sudoers.d/99-postinstall-tmp"
 EFI_GUID="8be4df61-93ca-11d2-aa0d-00e098032b8c"   # EFI_GLOBAL_VARIABLE
@@ -44,7 +44,7 @@ PHASES=(
     "5" "Firewall (UFW / GUFW)"
     "6" "Printing (CUPS)"
     "7" "Shell tweaks & paccache.timer"
-    "8" "Auto-updater ('update' command + KDE menu entry)"
+    "8" "Auto-updater ('update-archlinux' command + KDE menu entry)"
     "9" "Summary & reboot"
 )
 
@@ -177,8 +177,13 @@ as_user() {
 }
 
 # Temporary passwordless sudo so makepkg can install deps non-interactively.
+# Temporary passwordless sudo for the target user. verifypw=any matters: the
+# user's normal wheel rule still needs a password, and with the default
+# (verifypw=all) 'sudo -v' would then prompt on the terminal, drawing over the
+# dialog window (AUR helpers and the updater both call it).
 grant_nopasswd() {
-    echo "$TARGET_USER ALL=(ALL:ALL) NOPASSWD: ALL" > "$SUDOERS_TMP"
+    printf '%s\n' "Defaults:$TARGET_USER verifypw=any" \
+        "$TARGET_USER ALL=(ALL:ALL) NOPASSWD: ALL" > "$SUDOERS_TMP"
     chmod 440 "$SUDOERS_TMP"
     visudo -cf "$SUDOERS_TMP" &>/dev/null || { rm -f "$SUDOERS_TMP"; return 1; }
 }
@@ -386,9 +391,9 @@ sb_setup() {
     local tpm_note reason
     reason=$(tpm_skip_reason)
     if [ -z "$reason" ]; then
-        tpm_note="If that succeeds, LUKS + TPM2 auto-unlock is set up next.\n\nWARNING: if you choose No (continue without rebooting), TPM2 auto-unlock is\nSKIPPED. Binding the TPM before Secure Boot is active would not work and would\nhave to be redone. To set up TPM2 later: reboot, log in as root and run\n\n    bash $SCRIPT_DEST\n\nIt verifies Secure Boot and then sets up TPM2 automatically."
+        tpm_note="If that succeeds, LUKS + TPM2 auto-unlock is set up next.\n\nWARNING: if you choose No (continue without rebooting), TPM2 auto-unlock is\nSKIPPED. Binding the TPM before Secure Boot is active would not work and would\nhave to be redone. To set up TPM2 later: reboot, log in as root and run\nphase 1 (Secure Boot + LUKS/TPM2) on its own:\n\n    bash $SCRIPT_DEST --phase 1\n\nIt verifies Secure Boot and then sets up TPM2 automatically."
     else
-        tpm_note="TPM2 auto-unlock will be skipped: $reason.\n\nIf you choose No, verify Secure Boot later by rebooting, logging in as root\nand running:  bash $SCRIPT_DEST"
+        tpm_note="TPM2 auto-unlock will be skipped: $reason.\n\nIf you choose No, verify Secure Boot later by rebooting, logging in as root\nand running phase 1 on its own:\n\n    bash $SCRIPT_DEST --phase 1"
     fi
 
     if yesno "Reboot Required" "Keys are enrolled, automatic signing works and every EFI binary is signed.\n\nA reboot is needed to activate Secure Boot. Log in as root afterwards and this script re-launches automatically to verify:\n\n  Installed:   sbctl is installed\n  Setup Mode:  disabled\n  Secure Boot: enabled\n\n${tpm_note}\n\nReboot now?  (No = continue with the other phases)"; then
@@ -564,11 +569,37 @@ phase_luks_tpm() {
         sed -i "s|\$| rd.luks.options=${uuid}=tpm2-device=auto|" "$CMDLINE_FILE"
     fi
 
-    run_logged "Rebuilding Unified Kernel Images" mkinitcpio -P \
-        || { fail "mkinitcpio failed. See $LOG_FILE."; return 1; }
-    sb_sign_all   # rebuilt UKIs are unsigned until re-signed (no-op without sbctl keys)
+    # No kernel reinstall here: the UKIs are only rebuilt if they are out of
+    # date (new kernel command line or TPM2 libraries), otherwise left alone.
+    local uki_note="Unified Kernel Images already up to date (not rebuilt)."
+    if uki_stale; then
+        run_logged "Rebuilding Unified Kernel Images" mkinitcpio -P \
+            || { fail "mkinitcpio failed. See $LOG_FILE."; return 1; }
+        sb_sign_all   # rebuilt UKIs are unsigned until re-signed (no-op without sbctl keys)
+        uki_note="Unified Kernel Images rebuilt and signed."
+    else
+        log_file "UKIs newer than $CMDLINE_FILE and tpm2-tss; not rebuilt"
+    fi
 
-    msg "TPM2 Enrolled" "TPM2 auto-unlock configured.\n\n  Device: $dev\n  PCRs:   $pcrs\n\nThe next boot should unlock without a passphrase. If it doesn't, the passphrase prompt still works.\n\nIf you later change Secure Boot keys or firmware, re-run phase 1."
+    msg "TPM2 Enrolled" "TPM2 auto-unlock configured.\n\n  Device: $dev\n  PCRs:   $pcrs\n\n$uki_note\n\nThe next boot should unlock without a passphrase. If it doesn't, the passphrase prompt still works.\n\nIf you later change Secure Boot keys or firmware, re-run phase 1:\n\n    bash $SCRIPT_DEST --phase 1"
+}
+
+# True if a UKI needs rebuilding for TPM2 unlock: it is older than the kernel
+# command line (which it embeds) or than the tpm2-tss install (sd-encrypt only
+# adds the TPM2 libraries if tpm2-tss was installed when the image was built).
+# Also true if no UKI is found, so the rebuild is never wrongly skipped.
+uki_stale() {
+    local uki tss="" f found=0
+    for f in /var/lib/pacman/local/tpm2-tss-[0-9]*/desc; do
+        [ -f "$f" ] && tss="$f"
+    done
+    for uki in /efi/EFI/Linux/*.efi; do
+        [ -f "$uki" ] || continue
+        found=1
+        [ "$CMDLINE_FILE" -nt "$uki" ] && return 0
+        [ -n "$tss" ] && [ "$tss" -nt "$uki" ] && return 0
+    done
+    [ "$found" -eq 0 ]
 }
 
 # ============================================================================
@@ -915,7 +946,7 @@ phase_autoupdate() {
     [ -x "$UPDATER_BIN" ] && sed -n 2p "$UPDATER_BIN" | grep -qxF "$UPDATER_MARKER" \
         && already="\n\nNOTE: it is already installed; this will reinstall the latest version."
 
-    yesno "Auto-Updater" "Install the Arch Linux updater?\n\nIt is downloaded from GitHub:\n  $UPDATER_URL\n\nand installs:\n  - the 'update' command          ($UPDATER_BIN)\n  - a KDE menu entry               'Full System Update'\n\nIt updates official packages, AUR packages and Flatpaks in one go.\nRun 'update --help' as your normal user for the options.${already}" || return 0
+    yesno "Auto-Updater" "Install the Arch Linux updater?\n\nIt is downloaded from GitHub:\n  $UPDATER_URL\n\nand installs:\n  - the 'update-archlinux' command  ($UPDATER_BIN)\n  - a KDE menu entry                'Full System Update'\n\nIt updates official packages, AUR, Flatpak, Oh My Zsh, rustup, pipx, uv tools\nand Distrobox (whichever are installed) in one go, with optional extras\n(mirrors, containers, firmware, cache cleanup). Its menu remembers your choices.\nRun 'update-archlinux --help' as your normal user for the options.${already}" || return 0
 
     command -v curl &>/dev/null || pac curl || return 1
     pick_user || return 1   # the updater refuses to run as root: install as the user
@@ -942,7 +973,7 @@ phase_autoupdate() {
         fail "Installing the auto-updater failed. See $LOG_FILE."
         return 1
     fi
-    msg "Auto-Updater" "Installed.\n\n  Command:    $UPDATER_BIN  (run 'update' as your normal user)\n  KDE entry:  Full System Update  (Applications > System)\n\nUseful commands:\n  update --full        system, AUR and Flatpak\n  update --help        all options\n  update --uninstall   remove it again"
+    msg "Auto-Updater" "Installed.\n\n  Command:    $UPDATER_BIN  (run 'update-archlinux' as your normal user)\n  KDE entry:  Full System Update  (Applications > System)\n\nUseful commands:\n  update-archlinux               menu (remembers your choices)\n  update-archlinux --full        every installed package source\n  update-archlinux --help        all options\n  update-archlinux --uninstall   remove it again"
 }
 
 # ============================================================================
@@ -1048,6 +1079,6 @@ esac
 
 if [ "$(sb_state)" = "pending_verify" ]; then
     echo "Secure Boot is waiting for a reboot. To verify it and set up TPM2 afterwards,"
-    echo "log in as root and run:  bash $SCRIPT_DEST"
+    echo "log in as root and run phase 1:  bash $SCRIPT_DEST --phase 1"
 fi
 exit 0
