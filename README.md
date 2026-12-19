@@ -7,9 +7,6 @@
   <a href="#ai-disclaimer"><img src="https://img.shields.io/badge/code-AI--assisted-blueviolet" alt="AI-assisted code"></a>
 </p>
 
-> [!WARNING]
-> Scripts in the WIP folder are a work in progress and should not be executed directly.
-
 <a id="ai-disclaimer"></a>
 
 > [!IMPORTANT]
