@@ -24,7 +24,7 @@ BACKTITLE="Arch Linux Post-Install"
 LOG_FILE="/root/arch-postinstall.log"
 DONE_FILE="/root/.postinstall_done"           # checked by the installer's login hook
 SUDOERS_TMP="/etc/sudoers.d/99-postinstall-tmp"
-EFI_GUID="8be4df61-93ca-11d2-aa0d-00e07c027f31"
+EFI_GUID="8be4df61-93ca-11d2-aa0d-00e098032b8c"   # EFI_GLOBAL_VARIABLE
 SBCTL_DIR="/var/lib/sbctl/keys"
 CMDLINE_FILE="/etc/cmdline.d/root.conf"
 
@@ -216,9 +216,26 @@ sb_sign_all() {
         exit $rc' _ "${files[@]}"
 }
 
+# sbctl_field installed|setup_mode|secure_boot — prints 1, 0 or "unknown",
+# read from 'sbctl status --json'. Falls back to the raw EFI variables.
+sbctl_field() {
+    local v
+    v=$(sbctl status --json 2>/dev/null | tr -d ' \t\n' | sed -n "s/.*\"$1\":\(true\|false\).*/\1/p")
+    case "$v" in
+        true)  echo 1 ;;
+        false) echo 0 ;;
+        *)
+            case "$1" in
+                setup_mode)  efi_flag SetupMode ;;
+                secure_boot) efi_flag SecureBoot ;;
+                *)           echo unknown ;;
+            esac ;;
+    esac
+}
+
 # True if sbctl's own keys are enrolled in firmware (sbctl status: "Installed")
 sbctl_owns_pk() {
-    sbctl status 2>&1 | grep -i 'installed' | grep -q '✓'
+    [ "$(sbctl_field installed)" = "1" ]
 }
 
 # Persistent state so the flow survives the reboot (and the installer's login
@@ -309,8 +326,8 @@ phase_secureboot() {
 
     local state sb setup owns=0 choice
     state=$(sb_state)
-    sb=$(efi_flag SecureBoot)
-    setup=$(efi_flag SetupMode)
+    sb=$(sbctl_field secure_boot)
+    setup=$(sbctl_field setup_mode)
     sbctl_owns_pk && owns=1
 
     # ── Success: installed, Setup Mode disabled, Secure Boot enabled ──
