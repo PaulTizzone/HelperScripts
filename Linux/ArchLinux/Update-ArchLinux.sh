@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 # HelperScripts:Update-ArchLinux
-# Version: 1.0.0
+# Version: 1.1.0
 # ============================================================================
 # Update-ArchLinux.sh - sequential system updater for Arch Linux and CachyOS
 # ============================================================================
@@ -32,6 +32,7 @@ LOG_DIR="/var/log/update"
 LOG_KEEP=10
 REFLECTOR_CONF="/etc/xdg/reflector/reflector.conf"
 MIRRORLIST="/etc/pacman.d/mirrorlist"
+CONFIG_FILE="/etc/update-archlinux.conf"   # saved Always/Never answers
 
 SELF=$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null || true)
 VERSION=$(sed -n '3s/^# Version: *//p' "$SELF" 2>/dev/null)
@@ -48,6 +49,16 @@ OFFER_MIRRORS=0 OFFER_FIRMWARE=0 OFFER_PKG=0
 LOG_FILE="" KEEPALIVE_PID=""
 PENDING_LOG=() ORIG_ARGS=()
 RESULT_NAMES=() RESULT_STATES=() RESULT_DETAILS=() REBOOT_PKGS=()
+declare -A CONF=()                      # saved answers: key -> always|never
+# Extras that can be saved: config key and the question used by --reconfigure
+EXTRA_KEYS=(mirrors firmware orphans cache timer)
+EXTRA_QUESTIONS=(
+    "Refresh the mirror list first?"
+    "Check for firmware updates (fwupd)?"
+    "Check for and remove orphaned packages?"
+    "Trim the package cache (keep the last 2 versions)?"
+    "Enable paccache.timer if it's disabled?"
+)
 
 if [[ -t 1 ]]; then
     C_0=$'\e[0m' C_B=$'\e[1m' C_D=$'\e[2m' C_R=$'\e[31m' C_G=$'\e[32m' C_Y=$'\e[33m' C_C=$'\e[36m'
@@ -111,17 +122,106 @@ init_log() {
     PENDING_LOG=()
 }
 
-decide() {  # decide VAR "question" - ask about an extra that wasn't chosen by switch or menu
-    local var=$1 question=$2 answer
+# ── Saved answers (/etc/update-archlinux.conf) ───────────────────────────────
+# The file is read as plain "key=always|never" lines and is never executed.
+load_config() {
+    CONF=()
+    [[ -r $CONFIG_FILE ]] || return 0
+    local k v
+    while IFS='=' read -r k v; do
+        [[ $k =~ ^[a-z-]+$ && ( $v == always || $v == never ) ]] && CONF[$k]=$v
+    done <"$CONFIG_FILE"
+    return 0
+}
+
+write_config() {    # write CONF to the config file (removes the file if CONF is empty)
+    if (( ${#CONF[@]} == 0 )); then
+        sudo rm -f -- "$CONFIG_FILE"
+        return
+    fi
+    local tmp k
+    tmp=$(mktemp) || return 1
+    {
+        printf '# Saved answers for Update-ArchLinux (always|never).\n'
+        printf '# Change them with: update --reconfigure   Clear them with: update --reset-config\n'
+        for k in $(printf '%s\n' "${!CONF[@]}" | sort); do printf '%s=%s\n' "$k" "${CONF[$k]}"; done
+    } >"$tmp"
+    sudo install -m 644 -o root -g root "$tmp" "$CONFIG_FILE"
+    local rc=$?
+    rm -f "$tmp"
+    return "$rc"
+}
+
+save_choice() {     # save_choice KEY always|never|"" - "" forgets the saved answer
+    if [[ -n $2 ]]; then CONF[$1]=$2; else unset "CONF[$1]"; fi
+    write_config || warn "Couldn't write $CONFIG_FILE - the answer applies to this run only."
+}
+
+ask_choice() {      # ask_choice "question" - sets CHOICE to yes|no|always|never (Enter = no)
+    local answer
+    while true; do
+        read -rp "$(printf '%s?%s %s [y]es / [N]o / [a]lways / ne[v]er: ' "$C_C" "$C_0" "$1")" answer || answer=n
+        case ${answer,,} in
+            y|yes)       CHOICE=yes ;;
+            ''|n|no)     CHOICE=no ;;
+            a|always)    CHOICE=always ;;
+            v|never)     CHOICE=never ;;
+            *) printf '  Please answer y, n, a (always) or v (never).\n' >&2; continue ;;
+        esac
+        return 0
+    done
+}
+
+decide() {  # decide VAR KEY "question" - ask about an extra that wasn't chosen by switch or menu
+    local var=$1 key=$2 question=$3 saved=${CONF[$2]:-}
     [[ -n ${!var} ]] && return 0
+    if [[ $saved == always || $saved == never ]]; then
+        if [[ $saved == always ]]; then printf -v "$var" 1; else printf -v "$var" 0; fi
+        log INFO "Saved answer ($key=$saved): $question"
+        return 0
+    fi
     if (( NOCONFIRM || DECIDED )); then
         printf -v "$var" 0
         log INFO "Not requested: $question"
         return 0
     fi
-    read -rp "$(printf '%s?%s %s [y/N] ' "$C_C" "$C_0" "$question")" answer
-    if [[ ${answer,,} == y || ${answer,,} == yes ]]; then printf -v "$var" 1; else printf -v "$var" 0; fi
-    log INFO "Asked: $question -> $([[ ${!var} == 1 ]] && echo yes || echo no)"
+    ask_choice "$question"
+    case $CHOICE in
+        yes|always) printf -v "$var" 1 ;;
+        *)          printf -v "$var" 0 ;;
+    esac
+    [[ $CHOICE == always || $CHOICE == never ]] && save_choice "$key" "$CHOICE"
+    log INFO "Asked: $question -> $CHOICE"
+}
+
+do_reconfigure() {
+    header "Reconfigure saved answers"
+    [[ -t 0 ]] || die "--reconfigure needs a terminal."
+    info "Answer each question again. Yes/No means 'ask me each time'."
+    local i key
+    for i in "${!EXTRA_KEYS[@]}"; do
+        key=${EXTRA_KEYS[i]}
+        printf '  %sSaved: %s%s\n' "$C_D" "${CONF[$key]:-ask each time}" "$C_0"
+        ask_choice "${EXTRA_QUESTIONS[i]}"
+        case $CHOICE in
+            always|never) CONF[$key]=$CHOICE ;;
+            *)            unset "CONF[$key]" ;;
+        esac
+    done
+    if write_config; then
+        ok "Saved to $CONFIG_FILE."
+        result "Reconfigure" OK "${#CONF[@]} saved answer(s)"
+    else
+        result "Reconfigure" FAIL "couldn't write $CONFIG_FILE"
+    fi
+}
+
+do_reset_config() {
+    header "Reset saved answers"
+    sudo rm -f -- "$CONFIG_FILE" || die "Couldn't remove $CONFIG_FILE."
+    CONF=()
+    ok "Removed $CONFIG_FILE - you'll be asked about extras again."
+    result "Reset config" OK "removed"
 }
 
 # ── Help ─────────────────────────────────────────────────────────────────────
@@ -143,6 +243,7 @@ Sources:
   --flatpak           System and user Flatpaks, then remove unused runtimes
 
 Extras (off unless switched on; without -y you're asked about them):
+  (answer y/N/a/v: yes, no, always, never - always/never are saved to $CONFIG_FILE)
   --mirrors           Refresh the mirror list first (works on its own too)
   --firmware          Firmware updates with fwupdmgr
   --orphans           List and remove orphaned packages
@@ -151,8 +252,10 @@ Extras (off unless switched on; without -y you're asked about them):
   --self-update       Update the installed 'update' command from GitHub first
 
 Options:
-  -y, --y, --noconfirm  No prompts; extras run only if switched on
+  -y, --y, --noconfirm  No prompts; extras run only if switched on or saved as "always"
   --pause             Wait for Enter before closing (used by the KDE entry)
+  --reconfigure       Re-answer the extras questions and update the saved answers
+  --reset-config      Delete the saved answers ($CONFIG_FILE)
   --install           Install as $INSTALL_PATH plus a KDE menu entry
   --uninstall         Remove the command and the KDE menu entry
   -h, --help          Show this help
@@ -186,6 +289,8 @@ parse_args() {
             --self-update)      DO_SELFUPDATE=1 ;;
             -y|--y|--noconfirm) NOCONFIRM=1 ;;
             --pause)            PAUSE=1 ;;
+            --reconfigure)      ACTION=reconfigure ;;
+            --reset-config)     ACTION=reset-config ;;
             --install)          ACTION=install ;;
             --uninstall)        ACTION=uninstall ;;
             -h|--help)          usage; exit 0 ;;
@@ -404,7 +509,7 @@ step_mirrors() {
         log SKIP "reflector not installed - mirror refresh not offered"
         return 0
     fi
-    (( OFFER_MIRRORS )) && decide DO_MIRRORS "Refresh the mirror list first?"
+    (( OFFER_MIRRORS )) && decide DO_MIRRORS mirrors "Refresh the mirror list first?"
     on DO_MIRRORS || return 0
     header "Mirror refresh"
     local rc
@@ -535,7 +640,7 @@ step_firmware() {
         fi
         return 0
     fi
-    (( OFFER_FIRMWARE )) && decide DO_FIRMWARE "Check for firmware updates (fwupd)?"
+    (( OFFER_FIRMWARE )) && decide DO_FIRMWARE firmware "Check for firmware updates (fwupd)?"
     on DO_FIRMWARE || return 0
     header "Firmware (fwupd)"
     local rc args=(--no-reboot-check)
@@ -553,7 +658,7 @@ step_firmware() {
 }
 
 step_orphans() {
-    (( OFFER_PKG )) && decide DO_ORPHANS "Check for and remove orphaned packages?"
+    (( OFFER_PKG )) && decide DO_ORPHANS orphans "Check for and remove orphaned packages?"
     on DO_ORPHANS || return 0
     header "Orphaned packages"
     local orphans=() nc=()
@@ -585,7 +690,7 @@ step_cache() {
         fi
         return 0
     fi
-    (( OFFER_PKG )) && decide DO_CACHE "Trim the package cache (keep the last 2 versions)?"
+    (( OFFER_PKG )) && decide DO_CACHE cache "Trim the package cache (keep the last 2 versions)?"
     on DO_CACHE || return 0
     header "Package cache"
     if run sudo paccache -rk2; then result "Package cache" OK "trimmed to the last 2 versions"
@@ -613,7 +718,7 @@ step_timer() {
         fi
         return 0
     fi
-    (( OFFER_PKG )) && decide DO_TIMER "paccache.timer is disabled. Enable it (weekly automatic cache trim)?"
+    (( OFFER_PKG )) && decide DO_TIMER timer "paccache.timer is disabled. Enable it (weekly automatic cache trim)?"
     on DO_TIMER || return 0
     header "paccache.timer"
     if run sudo systemctl enable --now paccache.timer; then
@@ -704,11 +809,14 @@ main() {
 
     start_sudo
     init_log
+    load_config
     log INFO "Update-ArchLinux v$VERSION run by $(id -un) on $(uname -n): ${ORIG_ARGS[*]:-(menu)}"
 
     case $ACTION in
         install)   do_install;   summary; exit ;;
         uninstall) do_uninstall; summary; exit ;;
+        reconfigure)  do_reconfigure;  summary; exit ;;
+        reset-config) do_reset_config; summary; exit ;;
     esac
 
     if [[ -n ${UPDATE_OLD_VERSION:-} ]]; then

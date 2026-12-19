@@ -70,7 +70,16 @@ Extras are off by default. Each one runs only if you name its switch or tick it 
 | `--paccache-timer` | Enables `paccache.timer` (weekly cache trim) if it's disabled. |
 | `--self-update` | Updates the installed `update` command from GitHub before anything else. See [Self-update](#self-update). |
 
-If you run `update` with switches but without `-y`, you're asked `[y/N]` about each relevant extra you didn't name, at the point in the run where it applies. Pressing Enter means no.
+If you run `update` with switches but without `-y`, you're asked about each relevant extra you didn't name, at the point in the run where it applies:
+
+| Key | Meaning |
+|---|---|
+| `y` | Yes, this time only. |
+| `n` or Enter | No, this time only. |
+| `a` | Always: yes now, and every future run without asking. |
+| `v` | Never: no now, and every future run without asking (ne**v**er, since `n` is taken). |
+
+Always and Never are saved to `/etc/update-archlinux.conf` as plain `key=always` / `key=never` lines (keys: `mirrors`, `firmware`, `orphans`, `cache`, `timer`). The file is read as data, never executed. Saved answers also apply with `-y`. A switch or a menu choice overrides a saved answer for that run. Use `--reconfigure` to re-answer the questions (Yes/No there means "ask me each time") and `--reset-config` to delete the file.
 
 - Mirrors are offered when system packages are selected.
 - Firmware is offered when any source is selected and fwupd is installed.
@@ -81,8 +90,10 @@ If you run `update` with switches but without `-y`, you're asked `[y/N]` about e
 
 | Switch | What it does |
 |---|---|
-| `-y`, `--y`, `--noconfirm` | No prompts at all. pacman, the AUR helper and flatpak run non-interactively, and extras run only if you named their switches. If both paru and yay are installed, paru is used. |
+| `-y`, `--y`, `--noconfirm` | No prompts at all. pacman, the AUR helper and flatpak run non-interactively, and extras run only if you named their switches or saved them as Always. If both paru and yay are installed, paru is used. |
 | `--pause` | Waits for Enter before closing. The KDE entry uses this. |
+| `--reconfigure` | Asks every extras question again and updates the saved answers, then exits without updating anything. |
+| `--reset-config` | Deletes `/etc/update-archlinux.conf`, so you're asked about extras again. |
 | `--install` / `--uninstall` | Installs or removes the command and the KDE entry. |
 | `-h`, `--help` | Shows the switch list. |
 | `--version` | Shows the version. |
