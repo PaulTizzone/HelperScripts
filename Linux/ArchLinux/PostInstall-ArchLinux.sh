@@ -7,8 +7,8 @@
 #   optionally LUKS2 (sd-encrypt, kernel cmdline in /etc/cmdline.d/root.conf),
 #   with sbctl, git, base-devel, pacman-contrib and sudo already installed.
 #
-# Phases: Secure Boot, LUKS+TPM2, Plasma, AUR helper, zsh, firewall,
-#         printing, shell tweaks, summary.
+# Phases: Secure Boot (+ LUKS/TPM2 once Secure Boot is verified), Plasma,
+#         AUR helper, zsh, firewall, printing, shell tweaks, summary.
 #
 # NOTE: 'set -e' is intentionally NOT used. dialog returns non-zero when the user
 # presses Back/Esc, which is normal flow here. Failures are checked explicitly.
@@ -23,21 +23,22 @@ BACKTITLE="Arch Linux Post-Install"
 
 LOG_FILE="/root/arch-postinstall.log"
 DONE_FILE="/root/.postinstall_done"           # checked by the installer's login hook
+SCRIPT_DEST="/root/PostInstall-ArchLinux.sh"  # what the login hook launches
+HOOK_TAG="ARCH-INSTALLER POSTINSTALL HOOK"
 SUDOERS_TMP="/etc/sudoers.d/99-postinstall-tmp"
 EFI_GUID="8be4df61-93ca-11d2-aa0d-00e098032b8c"   # EFI_GLOBAL_VARIABLE
 SBCTL_DIR="/var/lib/sbctl/keys"
 CMDLINE_FILE="/etc/cmdline.d/root.conf"
 
 PHASES=(
-    "1" "Secure Boot (sbctl keys, signing, enrolment, verify)"
-    "2" "LUKS + TPM2 auto-unlock"
-    "3" "KDE Plasma desktop"
-    "4" "AUR helper (paru / yay)"
-    "5" "zsh + Oh My Zsh"
-    "6" "Firewall (UFW / GUFW)"
-    "7" "Printing (CUPS)"
-    "8" "Shell tweaks & paccache.timer"
-    "9" "Summary & reboot"
+    "1" "Secure Boot (sbctl) + LUKS/TPM2 auto-unlock"
+    "2" "KDE Plasma desktop"
+    "3" "AUR helper (paru / yay)"
+    "4" "zsh + Oh My Zsh"
+    "5" "Firewall (UFW / GUFW)"
+    "6" "Printing (CUPS)"
+    "7" "Shell tweaks & paccache.timer"
+    "8" "Summary & reboot"
 )
 
 usage() {
@@ -184,9 +185,48 @@ efi_flag() {
 }
 flag_text() { case "$1" in 1) echo Yes ;; 0) echo No ;; *) echo unknown ;; esac; }
 
+# Make sure this script launches again on the next interactive root login:
+#   - keep a copy at $SCRIPT_DEST (the path the hook runs)
+#   - remove $DONE_FILE (the hook only runs while it is absent)
+#   - put the hook in the file a bash login shell actually reads: only the
+#     FIRST existing of .bash_profile / .bash_login / .profile is read
+#     (plus .zprofile if root's shell is zsh)
+ensure_autorun() {
+    local self f files=()
+    self=$(realpath "$0" 2>/dev/null || echo "$0")
+    if [ "$self" != "$SCRIPT_DEST" ] && [ -f "$self" ]; then
+        cp -f "$self" "$SCRIPT_DEST"
+    fi
+    chmod +x "$SCRIPT_DEST" 2>/dev/null
+    rm -f "$DONE_FILE"
+
+    for f in /root/.bash_profile /root/.bash_login /root/.profile; do
+        [ -f "$f" ] && { files+=("$f"); break; }
+    done
+    [ ${#files[@]} -gt 0 ] || files+=(/root/.profile)
+    case "$(getent passwd root | cut -d: -f7)" in */zsh) files+=(/root/.zprofile) ;; esac
+
+    for f in "${files[@]}"; do
+        grep -qF "$HOOK_TAG" "$f" 2>/dev/null && continue
+        cat >> "$f" << HOOK
+
+# $HOOK_TAG — runs PostInstall on root login until it finishes
+case \$- in
+    *i*)
+        if [ -t 0 ] && [ ! -f $DONE_FILE ] && [ -x $SCRIPT_DEST ]; then
+            bash $SCRIPT_DEST && touch $DONE_FILE
+        fi
+        ;;
+esac
+HOOK
+    done
+    log_file "autorun ensured (${files[*]})"
+}
+
 # Called after anything that makes the machine need a reboot that interrupts
-# the run. Exit non-zero so the installer's login hook re-launches us next time.
+# the run. Exit non-zero so the login hook re-launches us next time.
 reboot_and_exit() {
+    ensure_autorun
     sync
     "$@"
     exit 1
@@ -328,10 +368,11 @@ sb_setup() {
     fi
 
     sb_set_state pending_verify
-    if yesno "Reboot Required" "Keys are enrolled, automatic signing works and every EFI binary is signed.\n\nA reboot is needed to activate Secure Boot. This script will re-launch after the reboot and verify:\n\n  Installed: sbctl is installed\n  Setup Mode: disabled\n  Secure Boot: enabled\n\nReboot now?"; then
+    ensure_autorun
+    if yesno "Reboot Required" "Keys are enrolled, automatic signing works and every EFI binary is signed.\n\nA reboot is needed to activate Secure Boot. Log in as root afterwards and this script re-launches automatically to verify:\n\n  Installed:   sbctl is installed\n  Setup Mode:  disabled\n  Secure Boot: enabled\n\nIf that succeeds, LUKS + TPM2 auto-unlock is set up next.\n\nWARNING: if you do NOT reboot now, TPM2 auto-unlock is skipped. Binding the TPM\nbefore Secure Boot is active would not work (the measurements change at the\nreboot) and it would have to be reconfigured.\n\nReboot now?"; then
         reboot_and_exit systemctl reboot
     fi
-    msg "Secure Boot" "Reboot when ready, then re-run this script to verify Secure Boot is active."
+    msg "Secure Boot" "Reboot skipped, so LUKS + TPM2 setup is skipped too.\n\nThe script will re-launch on the next root login after you reboot, verify Secure Boot and then offer TPM2 setup."
 }
 
 phase_secureboot() {
@@ -353,7 +394,8 @@ phase_secureboot() {
         sb_sign_all   # idempotent; catches anything added since
         show_text "sbctl status" "$(sbctl status 2>&1)"
         show_text "sbctl verify" "$(sbctl verify 2>&1)"
-        msg "Secure Boot" "SUCCESS: Secure Boot is enabled and boot binaries are signed.\n\n  Installed:   sbctl is installed\n  Setup Mode:  disabled\n  Secure Boot: enabled\n\nThe sbctl pacman hook keeps future kernel and bootloader updates signed automatically."
+        msg "Secure Boot" "SUCCESS: Secure Boot is enabled and boot binaries are signed.\n\n  Installed:   sbctl is installed\n  Setup Mode:  disabled\n  Secure Boot: enabled\n\nThe sbctl pacman hook keeps future kernel and bootloader updates signed automatically.\n\nNext: LUKS + TPM2 auto-unlock."
+        phase_luks_tpm
         return 0
     fi
 
@@ -409,7 +451,8 @@ sb_autorun() {
 }
 
 # ============================================================================
-# PHASE 2: LUKS + TPM2 auto-unlock
+# PHASE 1 (continued): LUKS + TPM2 auto-unlock
+# Only called from phase_secureboot once Secure Boot is verified.
 # ============================================================================
 
 # Prints the block device holding the LUKS header (not the opened mapper).
@@ -436,11 +479,7 @@ phase_luks_tpm() {
         return 0
     fi
 
-    local sb note=""
-    sb=$(efi_flag SecureBoot)
-    [ "$sb" != "1" ] && note="WARNING: Secure Boot is not enabled yet. PCR 7 changes when it is switched on, which would invalidate the TPM binding. Finish Phase 1 first.\n\n"
-
-    yesno "TPM2 Auto-Unlock" "${note}LUKS device: $dev\n\nThis will bind a new key slot to the TPM so the disk unlocks automatically at boot.\nYour passphrase stays as a fallback.\n\nProceed?" || return 0
+    yesno "TPM2 Auto-Unlock" "LUKS device: $dev\n\nThis will bind a new key slot to the TPM so the disk unlocks automatically at boot.\nYour passphrase stays as a fallback.\n\nProceed?" || return 0
 
     pac tpm2-tss tpm2-tools || return 1
 
@@ -482,11 +521,11 @@ phase_luks_tpm() {
         || { fail "mkinitcpio failed. See $LOG_FILE."; return 1; }
     sb_sign_all   # rebuilt UKIs are unsigned until re-signed (no-op without sbctl keys)
 
-    msg "TPM2 Enrolled" "TPM2 auto-unlock configured.\n\n  Device: $dev\n  PCRs:   $pcrs\n\nThe next boot should unlock without a passphrase. If it doesn't, the passphrase prompt still works.\n\nIf you later change Secure Boot keys or firmware, re-run this phase."
+    msg "TPM2 Enrolled" "TPM2 auto-unlock configured.\n\n  Device: $dev\n  PCRs:   $pcrs\n\nThe next boot should unlock without a passphrase. If it doesn't, the passphrase prompt still works.\n\nIf you later change Secure Boot keys or firmware, re-run phase 1."
 }
 
 # ============================================================================
-# PHASE 3: KDE Plasma
+# PHASE 2: KDE Plasma
 # ============================================================================
 
 phase_plasma() {
@@ -519,7 +558,7 @@ phase_plasma() {
 }
 
 # ============================================================================
-# PHASE 4: AUR helper
+# PHASE 3: AUR helper
 # ============================================================================
 
 phase_aur_helper() {
@@ -560,7 +599,7 @@ phase_aur_helper() {
 }
 
 # ============================================================================
-# PHASE 5: zsh + Oh My Zsh
+# PHASE 4: zsh + Oh My Zsh
 # ============================================================================
 
 phase_zsh() {
@@ -687,7 +726,7 @@ phase_zsh() {
 }
 
 # ============================================================================
-# PHASE 6: Firewall
+# PHASE 5: Firewall
 # ============================================================================
 
 phase_firewall() {
@@ -713,7 +752,7 @@ phase_firewall() {
 }
 
 # ============================================================================
-# PHASE 7: Printing (CUPS)
+# PHASE 6: Printing (CUPS)
 # ============================================================================
 
 phase_printing() {
@@ -757,7 +796,7 @@ phase_printing() {
 }
 
 # ============================================================================
-# PHASE 8: Shell tweaks & paccache.timer
+# PHASE 7: Shell tweaks & paccache.timer
 # ============================================================================
 
 append_flavours() {
@@ -821,13 +860,13 @@ phase_shell() {
 }
 
 # ============================================================================
-# PHASE 9: Summary & reboot
+# PHASE 8: Summary & reboot
 # ============================================================================
 
 phase_summary() {
     local s=""
     local sb setup
-    sb=$(efi_flag SecureBoot); setup=$(efi_flag SetupMode)
+    sb=$(sbctl_field secure_boot); setup=$(sbctl_field setup_mode)
     s+="Secure Boot enabled:  $(flag_text "$sb")\n"
     s+="sbctl keys created:   $([ -f "$SBCTL_DIR/db/db.key" ] && echo Yes || echo No)\n"
 
@@ -874,14 +913,13 @@ phase_summary() {
 run_phase() {
     case "$1" in
         1) phase_secureboot ;;
-        2) phase_luks_tpm ;;
-        3) phase_plasma ;;
-        4) phase_aur_helper ;;
-        5) phase_zsh ;;
-        6) phase_firewall ;;
-        7) phase_printing ;;
-        8) phase_shell ;;
-        9) phase_summary ;;
+        2) phase_plasma ;;
+        3) phase_aur_helper ;;
+        4) phase_zsh ;;
+        5) phase_firewall ;;
+        6) phase_printing ;;
+        7) phase_shell ;;
+        8) phase_summary ;;
         *) echo "Unknown phase: $1" >&2; return 1 ;;
     esac
 }
@@ -897,13 +935,14 @@ run_all() {
 
 main_menu() {
     local default="1" choice
+    case "$(sb_state)" in done|skipped) default="2" ;; esac
     while true; do
         choice=$(menu "Post-Install Configuration" "Select a phase to run, or run them all in order." "$default" \
             "${PHASES[@]}" "A" "Run all phases in order" "Q" "Quit") || break
         case "$choice" in
             Q) break ;;
             A) run_all ;;
-            *) run_phase "$choice"; [ "$choice" -lt 9 ] && default=$((choice + 1)) ;;
+            *) run_phase "$choice"; [ "$choice" -lt 8 ] && default=$((choice + 1)) ;;
         esac
     done
     clear
@@ -918,4 +957,12 @@ case "${1:-}" in
     "")       sb_autorun; main_menu ;;
     *)        echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
 esac
+
+# Secure Boot is waiting for its post-reboot check: keep the login hook armed
+# (non-zero exit = the hook does not create $DONE_FILE).
+if [ "$(sb_state)" = "pending_verify" ]; then
+    ensure_autorun
+    echo "Secure Boot verification is pending: this script re-launches on the next root login after a reboot."
+    exit 1
+fi
 exit 0
