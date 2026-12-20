@@ -35,6 +35,8 @@ SUDOERS_TMP="/etc/sudoers.d/99-postinstall-tmp"
 EFI_GUID="8be4df61-93ca-11d2-aa0d-00e098032b8c"   # EFI_GLOBAL_VARIABLE
 SBCTL_DIR="/var/lib/sbctl/keys"
 CMDLINE_FILE="/etc/cmdline.d/root.conf"
+PACMAN_CONF="/etc/pacman.conf"
+P11K_PKG="powerlevel11k"    # AUR package; "powerlevel11k-git" follows the latest fixes
 
 PHASES=(
     "1" "Secure Boot (sbctl) + LUKS/TPM2 auto-unlock"
@@ -639,6 +641,42 @@ phase_plasma() {
 # PHASE 3: AUR helper
 # ============================================================================
 
+# aur_helper — print the installed AUR helper (paru first, like the updater's
+# -y), or return 1 if there is none.
+aur_helper() {
+    local h
+    for h in paru yay; do
+        command -v "$h" &>/dev/null && { echo "$h"; return 0; }
+    done
+    return 1
+}
+
+# Turn on 'Color' in pacman.conf (paru and yay follow pacman's setting).
+enable_pacman_color() {
+    grep -qE '^[[:space:]]*Color[[:space:]]*$' "$PACMAN_CONF" && return 0
+    if grep -qE '^#[[:space:]]*Color[[:space:]]*$' "$PACMAN_CONF"; then
+        sed -i -E 's/^#[[:space:]]*Color[[:space:]]*$/Color/' "$PACMAN_CONF"
+    else
+        sed -i '/^\[options\]/a Color' "$PACMAN_CONF"
+    fi
+    grep -qE '^Color$' "$PACMAN_CONF"
+}
+
+# aur_helper_configure paru|yay — first-use setup from each project's README:
+# record the installed -git packages, and check them for new commits on every
+# update (paru's packaged config already does; yay needs it saved).
+aur_helper_configure() {
+    local rc=0
+    run_logged "Configuring $1" as_user bash -c '
+        cd "$HOME" || exit 1
+        case "$1" in
+            paru) paru --gendb ;;
+            yay)  yay -Y --gendb && yay -Y --devel --save ;;
+        esac' _ "$1" || rc=1
+    enable_pacman_color || rc=1
+    return "$rc"
+}
+
 phase_aur_helper() {
     local choice
     choice=$(menu "AUR Helper" "Select an AUR helper to build and install\n(pre-built '-bin' packages are used to avoid long compile times):" "paru" \
@@ -647,12 +685,14 @@ phase_aur_helper() {
         "none" "Skip") || return 0
     [ "$choice" = "none" ] && { msg "Skipped" "No AUR helper installed."; return 0; }
 
+    pick_user || return 1
     if command -v "$choice" &>/dev/null; then
-        msg "AUR Helper" "$choice is already installed."
+        aur_helper_configure "$choice" \
+            || { fail "$choice is already installed, but configuring it failed. See $LOG_FILE."; return 1; }
+        msg "AUR Helper" "$choice was already installed. Its settings and pacman's colour output are configured."
         return 0
     fi
 
-    pick_user || return 1
     pac git base-devel || return 1
 
     # makepkg refuses to run as root: build as the normal user.
@@ -673,12 +713,58 @@ phase_aur_helper() {
         fail "Building $choice failed. See $LOG_FILE."
         return 1
     fi
-    msg "AUR Helper" "$choice installed (for user '$TARGET_USER').\n\nUse it as the normal user, never as root."
+    aur_helper_configure "$choice" \
+        || { fail "$choice is installed, but configuring it failed. See $LOG_FILE."; return 1; }
+    msg "AUR Helper" "$choice installed and configured (for user '$TARGET_USER').\n\nUse it as the normal user, never as root."
 }
 
 # ============================================================================
 # PHASE 4: zsh + Oh My Zsh
 # ============================================================================
+
+# Install Powerlevel11k with the AUR helper, as the normal user. Build-only
+# dependencies (Rust etc.) that the helper added are removed again.
+p11k_install() {
+    [ -x /usr/bin/p11k ] && return 0
+    local helper rc=0 args=(-S --needed --noconfirm --removemake)
+    helper=$(aur_helper) || { fail "Powerlevel11k needs an AUR helper (phase 3)."; return 1; }
+    if [ "$helper" = "paru" ]; then
+        args+=(--skipreview)
+    else
+        args+=(--answerclean None --answerdiff None --answeredit None)
+    fi
+    pac git base-devel || return 1
+
+    grant_nopasswd || { fail "Could not set up temporary sudo access."; return 1; }
+    run_logged "Installing $P11K_PKG with $helper (compiles from source, may take a while)" \
+        as_user bash -c 'cd "$HOME" && exec "$@"' _ "$helper" "${args[@]}" "$P11K_PKG" || rc=$?
+    revoke_nopasswd
+
+    if [ "$rc" -ne 0 ] || [ ! -x /usr/bin/p11k ]; then
+        fail "Installing $P11K_PKG failed. zsh itself is set up and its current theme was kept.\n\nSee $LOG_FILE."
+        return 1
+    fi
+}
+
+# p11k_wire ZSHRC — start Powerlevel11k from .zshrc and turn off other themes
+# (p11k replaces the shell theme; two themes would stack on screen).
+p11k_wire() {
+    local rc_file="$1"
+    # Empty theme = none. Powerlevel10k's instant prompt block and config line
+    # are commented out, not deleted.
+    as_user sed -i \
+        -e 's|^ZSH_THEME=.*|ZSH_THEME=""|' \
+        -e '/^if \[\[ -r .*p10k-instant-prompt/,/^fi/s|^|# |' \
+        -e '/^[^#].*\.p10k\.zsh/s|^|# |' "$rc_file" || return 1
+
+    # Must be at the top: p11k starts an inner zsh that reads .zshrc again.
+    # The guards keep zsh usable if p11k is removed, and skip 'zsh -ic CMD'.
+    grep -q 'P11K_ENGINE' "$rc_file" && return 0
+    as_user sed -i '1i\
+# Powerlevel11k (keep at the top of this file)\
+[[ -z "$P11K_ENGINE" && -z "$ZSH_EXECUTION_STRING" && -t 0 && -t 1 && -x /usr/bin/p11k ]] && exec /usr/bin/p11k --shell zsh\
+' "$rc_file"
+}
 
 phase_zsh() {
     pick_user || return 1
@@ -690,15 +776,27 @@ phase_zsh() {
         "z"                         "Jump to frequently used directories"             on \
         "history-substring-search"  "Search history with Up/Down"                     off \
         "fzf"                       "Fuzzy finder keybindings (installs fzf)"         off \
-        "powerlevel10k"             "Fast prompt theme (installs a Nerd Font)"        off) || return 0
+        "powerlevel11k"             "Prompt theme, alpha (AUR build + Nerd Font)"     off) || return 0
 
     local selected=() p
     while IFS= read -r p; do [ -n "$p" ] && selected+=("$p"); done <<< "$sel"
     has() { printf '%s\n' "${selected[@]:-}" | grep -qxF -- "$1"; }
 
+    # Powerlevel11k comes from the AUR and is kept up to date by the AUR helper.
+    if has powerlevel11k && ! aur_helper >/dev/null; then
+        msg "Powerlevel11k" "Powerlevel11k is an AUR package, so it needs an AUR helper to install and update it.\n\nChoose one on the next screen, or 'Skip' to continue without Powerlevel11k."
+        phase_aur_helper
+        if ! aur_helper >/dev/null; then
+            local kept=()
+            for p in "${selected[@]}"; do [ "$p" = "powerlevel11k" ] || kept+=("$p"); done
+            selected=("${kept[@]}")
+            msg "Powerlevel11k" "No AUR helper is installed, so Powerlevel11k is skipped. The rest of the zsh setup continues."
+        fi
+    fi
+
     local pkgs=(zsh git)
     has fzf && pkgs+=(fzf)
-    has powerlevel10k && pkgs+=(ttf-meslo-nerd)
+    has powerlevel11k && pkgs+=(ttf-meslo-nerd)
 
     local omz="$TARGET_HOME/.oh-my-zsh"
     local custom="$omz/custom"
@@ -710,21 +808,19 @@ phase_zsh() {
         clones+=("zsh-autosuggestions|https://github.com/zsh-users/zsh-autosuggestions.git|$custom/plugins/zsh-autosuggestions")
     has zsh-syntax-highlighting && \
         clones+=("zsh-syntax-highlighting|https://github.com/zsh-users/zsh-syntax-highlighting.git|$custom/plugins/zsh-syntax-highlighting")
-    has powerlevel10k && \
-        clones+=("powerlevel10k|https://github.com/romkatv/powerlevel10k.git|$custom/themes/powerlevel10k")
 
     # Build the plugin list ('plugins=(...)' is what Oh My Zsh actually reads).
     # zsh-syntax-highlighting must come last.
     local plugins=(git)
     for p in "${selected[@]:-}"; do
         case "$p" in
-            powerlevel10k|zsh-syntax-highlighting|"") ;;
+            powerlevel11k|zsh-syntax-highlighting|"") ;;
             *) plugins+=("$p") ;;
         esac
     done
     has zsh-syntax-highlighting && plugins+=(zsh-syntax-highlighting)
-    local theme="default"
-    has powerlevel10k && theme="powerlevel10k"
+    local theme="unchanged"
+    has powerlevel11k && theme="powerlevel11k (set up in the next step)"
 
     # All steps run inside ONE progress window, ending with a status summary.
     zsh_install_all() {
@@ -768,9 +864,6 @@ phase_zsh() {
         else
             echo "plugins=(${plugins[*]})" | as_user tee -a "$zshrc" >/dev/null
         fi
-        if [ "$theme" = "powerlevel10k" ]; then
-            as_user sed -i 's|^ZSH_THEME=.*|ZSH_THEME="powerlevel10k/powerlevel10k"|' "$zshrc"
-        fi
 
         zsh_path=$(command -v zsh)
         grep -qxF "$zsh_path" /etc/shells || echo "$zsh_path" >> /etc/shells
@@ -797,9 +890,13 @@ phase_zsh() {
     [ "$rc" -eq 0 ] || { log_file "ERROR: zsh setup failed"; return 1; }
     SYSTEM_SYNCED=1
 
-    if has powerlevel10k && yesno "Powerlevel10k" "Run the Powerlevel10k configuration wizard now?\n\nIt needs a terminal using a Nerd Font (e.g. 'MesloLGS Nerd Font') to render correctly.\nIf you skip it, the wizard starts automatically the first time '$TARGET_USER' opens zsh."; then
+    has powerlevel11k || return 0
+    p11k_install || return 1
+    p11k_wire "$zshrc" || { fail "Could not add Powerlevel11k to $zshrc."; return 1; }
+
+    if yesno "Powerlevel11k" "Powerlevel11k is installed. Run its configuration wizard now?\n\nIt needs a terminal using a Nerd Font (e.g. 'MesloLGS Nerd Font') to render correctly.\nIf you skip it, the built-in 'lean' theme is used. '$TARGET_USER' can run 'p11k configure' at any time."; then
         clear
-        as_user zsh -ic 'p10k configure' || true
+        as_user p11k configure || true
     fi
 }
 

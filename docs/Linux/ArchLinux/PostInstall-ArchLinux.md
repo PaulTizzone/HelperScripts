@@ -41,7 +41,7 @@ In the menu, choosing a phase moves the default to the next one. `A` runs all ph
 |---|---|---|
 | 1 | Secure Boot (sbctl) + LUKS/TPM2 auto-unlock | See [Phase 1](#phase-1-secure-boot-and-luks-tpm2). |
 | 2 | KDE Plasma desktop | Checklist of packages: `plasma-meta`, `sddm`, `sddm-kcm`, `konsole`, `dolphin`, `ark`, `kate` and `kcalc` (on by default), plus `print-manager` and `firefox` (off). Enables `sddm.service` if SDDM is installed. |
-| 3 | AUR helper | Builds `paru-bin` or `yay-bin` as your normal user (makepkg refuses root). Sudo is granted temporarily through `/etc/sudoers.d/99-postinstall-tmp` for the build, then removed. |
+| 3 | AUR helper | Builds `paru-bin` or `yay-bin` as your normal user (makepkg refuses root). Sudo is granted temporarily through `/etc/sudoers.d/99-postinstall-tmp` for the build, then removed. Then configures the helper, see [Phase 3](#phase-3-aur-helper). |
 | 4 | zsh + Oh My Zsh | Installs zsh, clones Oh My Zsh and the plugins you choose, edits `~/.zshrc` and sets zsh as the user's default shell. |
 | 5 | Firewall | Installs UFW (optionally with the GUFW front-end), sets deny incoming / allow outgoing, and enables it at boot. |
 | 6 | Printing | Installs CUPS and optional extras, and enables the services. |
@@ -85,6 +85,18 @@ It then:
 
 If you later change Secure Boot keys or firmware, re-run phase 1 (`bash /root/PostInstall-ArchLinux.sh --phase 1`).
 
+### Phase 3: AUR helper
+
+After installing the helper you choose (or if it is already installed), the script:
+
+- records the installed `-git` packages so their updates can be detected (`paru --gendb` or `yay -Y --gendb`)
+- for yay, saves `--devel` as a default, so `-git` packages are checked for new commits on every update. paru's packaged config already does this.
+- turns on `Color` in `/etc/pacman.conf`, which pacman, paru and yay all follow
+
+If you choose "Skip", none of this is changed.
+
+The helper also updates itself and every other AUR package, either directly or through [Update-ArchLinux](Update-ArchLinux.md).
+
 ### Phase 4: zsh plugins
 
 | Choice | Default | Notes |
@@ -94,9 +106,22 @@ If you later change Secure Boot keys or firmware, re-run phase 1 (`bash /root/Po
 | `z` | on | Jump to frequent directories |
 | `history-substring-search` | off | |
 | `fzf` | off | Installs `fzf` |
-| `powerlevel10k` | off | Installs `ttf-meslo-nerd` and sets the theme. Offers to run `p10k configure` afterwards; use a terminal with a Nerd Font. |
+| `powerlevel11k` | off | Prompt theme, see [Powerlevel11k](#powerlevel11k). |
 
 Existing clones are left alone, so re-running is safe. The new shell takes effect at next login.
+
+#### Powerlevel11k
+
+[Powerlevel11k](https://github.com/Qaaxaap/powerlevel11k) is a Rust continuation of Powerlevel10k by a different author. It is alpha software and its config format can still change. Choosing it:
+
+1. installs `ttf-meslo-nerd`. Set your terminal to a Nerd Font.
+2. installs the AUR package `powerlevel11k` with your AUR helper (paru if both are installed), which compiles it from source and keeps it up to date afterwards. It runs as your normal user with the same temporary sudo access as phase 3. Build dependencies that weren't already installed (such as Rust) are removed afterwards. This step is skipped if `/usr/bin/p11k` exists. To follow the latest fixes instead, set `P11K_PKG` at the top of the script to `powerlevel11k-git`.
+3. sets `ZSH_THEME=""` in `~/.zshrc` and adds a line at the top that starts `p11k`. Keep that line at the top. It does nothing if `p11k` is not installed, so zsh still starts.
+4. offers to run `p11k configure`, which writes `~/.config/p11k/p11k.kdl`. Without it, the built-in `lean` theme is used.
+
+If no AUR helper is installed, the phase 3 menu opens first. Choosing "Skip" there skips only Powerlevel11k. If the build fails, zsh stays set up with its current theme.
+
+**Moving from Powerlevel10k:** its lines in `~/.zshrc` are commented out. `~/.p10k.zsh` and the theme clone are left in place but not used, and the old settings are not converted.
 
 ### Phase 5 to 7: other options
 
